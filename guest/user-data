@@ -1,0 +1,9 @@
+#cloud-config
+# Used only for the one-time baseline build. The build VM has no network
+# device; everything it needs arrives on two read-only-by-convention disks:
+# the seed ISO (this file, provision.sh, build.env) and the package media.
+users: []
+runcmd:
+  # agetty's vhangup() on hvc0 would revoke our console fd mid-run: keep it off.
+  - [systemctl, mask, --runtime, --now, serial-getty@hvc0.service]
+  - [sh, -c, 'mkdir -p /run/labseed && mount -o ro /dev/disk/by-id/virtio-labseed /run/labseed && sh /run/labseed/provision.sh 2>&1 | tee /var/log/lab-provision.log >/dev/hvc0; sync; poweroff']

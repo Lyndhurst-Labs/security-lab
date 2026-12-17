@@ -1,0 +1,11 @@
+#!/usr/bin/python3 -I
+"""Entry point; see `bin/lab --help`. Uses only the macOS system Python 3 stdlib."""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+os.umask(0o077)
+
+from labvm.cli import main  # noqa: E402
+
+sys.exit(main())
