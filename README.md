@@ -1,0 +1,108 @@
+# security-lab
+
+A disposable Debian 13 ARM64 virtual machine for evaluating potentially malicious software on an Apple Silicon Mac. The guest has no network device at all, no shared directories and no host sockets. Docker Engine runs inside the guest only. Maintained by Lyndhurst Labs.
+
+It is a thin Python wrapper (standard library only) around [vfkit](https://github.com/crc-org/vfkit), a command line tool for Apple's Virtualization.framework. Isolation is checked at runtime by `make verify`, not only declared in configuration. See [SECURITY.md](SECURITY.md) for the threat model and residual risks.
+
+**It is not** a guarantee. A hypervisor bug could let guest root escape. It has no way to move files in or out, no network, and no time sync. See "Not supported".
+
+## Requirements
+
+- Apple Silicon Mac, macOS 13 or newer, `.lab/` on APFS (baselines are APFS clones).
+- About 5 GB free, plus up to `disk_gib` (default 32) if the guest fills its disk.
+- Command line tools, for `/usr/bin/python3` (3.9). Everything else used is part of macOS (`curl`, `tar`, `hdiutil`, `codesign`, `lsof`).
+- No Homebrew, no sudo. Nothing is installed outside this directory.
+- The first `make create` downloads from `github.com`, `cloud.debian.org` and `snapshot.debian.org` on the host. The VM never has network access.
+
+## Quick start
+
+```
+make create     # downloads and verifies inputs, builds the baseline, clones instance "lab"
+make start      # boots, then verifies isolation; stops the VM if verification fails
+make shell      # root shell on the guest serial console (Ctrl-] detaches)
+make reset      # throw away guest changes: fresh disk from the baseline
+make destroy    # delete the instance
+```
+
+Measured on an M5 Pro: cold `make create` about 2.5 min, warm `make create` about 1 s, `make start` including verification about 9 s, `make reset` of a running VM about 12 s.
+
+## Commands
+
+All instance commands take `NAME=<name>` (default `lab`; lowercase letters, digits and `-`, up to 31 characters, starting with a letter). Each command only touches `.lab/instances/<name>`.
+
+| Target | What it does |
+|---|---|
+| `make create` | Build the baseline if missing or out of date, then clone instance `NAME`. If the instance exists it is left unchanged. |
+| `make start` | Check vfkit, baseline and disk, boot, run all checks. If any check is not PASS the VM is stopped and the command fails. If the VM is already running, it is only verified (and left running); the exit status is the verify result. |
+| `make stop` | Stop the VM (SIGTERM, then SIGKILL). |
+| `make status` | Show running state, devices, limits, disk use, and the instance's baseline digest compared with the current one. Exits 1 if the instance does not exist, or if a VM process that was not recorded still holds its disk (`make stop` recovers it). "Running" does not mean verified; use `make verify` for that. |
+| `make shell` | Attach to the serial console. Needs a terminal. |
+| `make verify` | Run all isolation checks on the running VM. |
+| `make reset` | Replace the instance disk and EFI variables with fresh clones of the baseline. A running VM is restarted and re-verified; a stopped VM stays stopped. |
+| `make destroy` | Stop and delete the instance. |
+| `make clean` | Delete the cached baseline and downloads (not instances; refuses if any instance exists). |
+| `make test` | Unit tests. No VM is started. |
+| `make test-e2e` | End-to-end tests with real VMs named `selftest-*`, including deliberately broken ones. Takes several minutes. |
+| `make lock-packages` | Maintainer step: re-resolve and pin the package list (see "Updating pins"). |
+
+## Changing limits
+
+Edit `lab.json`. All three keys are required.
+
+| Key | Default | Allowed |
+|---|---|---|
+| `cpus` | 4 | 1 to the host core count |
+| `memory_mib` | 8192 | 1024 to 75% of host RAM |
+| `disk_gib` | 32 | 8 to 1024 |
+
+- `cpus` and `memory_mib`: stop and start the VM. A running VM no longer matches `lab.json`, so `make verify` reports FAIL on `H-ARGV` and `H-LIMITS` until you do.
+- `disk_gib` is part of the baseline: run `make create` (rebuilds the baseline, about 2.5 min), then `make reset`. Until `make reset`, existing instances keep the old disk size and `make start` refuses them.
+
+## Reading verify output
+
+```
+PASS     H-DEVICES     [host] devices [...]
+NOT RUN  G-ROUTES      [guest] no observation for defroute4/defroute6/routeget
+```
+
+- `PASS`: the check observed what it claims. `FAIL`: it observed a violation. `NOT RUN`: it could not observe anything (VM stopped, console busy, missing tool, malformed output). `NOT RUN` is never treated as success.
+- Exit code of `bin/lab verify <name>`: `0` all 21 checks PASS; `1` at least one FAIL; `2` no FAIL but at least one NOT RUN. `make` reports any failure as its own exit code 2, so scripts that need to tell the cases apart should call `bin/lab` directly.
+- `[host]` checks (`H-*`) inspect the vfkit process from outside the guest: binary hash and signature, exact command line, device list, open files and sockets, environment, disk size. They are the authoritative evidence.
+- `[guest]` checks (`G-*`) run a probe over the console. Guest root can forge these, so they only corroborate the host checks.
+- While `make shell` is attached, guest checks are NOT RUN because the console is in use.
+
+## Using the shell
+
+`make shell` attaches to the guest's serial console as root. Ctrl-] detaches (the VM keeps running). Guest output passes through a filter that drops clipboard, query and mouse escape sequences. The console has no resize support: set the size by hand, for example `stty rows 50 cols 160`. The shell adds no network, mount or credential path.
+
+## Layout
+
+```
+Makefile, bin/lab      entry points (bin/lab runs under /usr/bin/python3 -I)
+labvm/                 core.py paths and pins, build.py baseline, vm.py vfkit, verify.py checks, console.py shell, cli.py
+guest/                 user-data, provision.sh (baseline build), probe.sh (guest probe)
+lab.json               CPU, memory, disk limits
+image.lock.json        pinned vfkit, Debian image, package repositories and .deb files
+tests/                 test_unit.py, test_e2e.py
+docs/                  architecture.md, artex-compatibility.md
+.lab/                  all local state (git-ignored): downloads, baseline, instances
+```
+
+## Updating pins
+
+Everything fetched is pinned in `image.lock.json`.
+
+1. Edit the entries you want to change: `vfkit` (url, sha256, team_id), `image` (url, sha512), `repos` (snapshot URL, `inrelease_sha256`, `packages_sha256`). Take the hashes from files you downloaded yourself over HTTPS.
+2. Run `make lock-packages`. It boots a network-less VM, lets apt resolve the package list against the pinned repositories, and rewrites the `debs` list.
+3. Review `git diff image.lock.json`, then `make create` (the baseline rebuilds because its inputs changed) and `make test-e2e`.
+
+## Not supported
+
+- Getting files into or out of the VM. There is deliberately no mechanism. Adding one needs a new device type, its own allowlist entry, checks and positive controls (see AGENTS.md).
+- Network access of any kind, port forwarding, clipboard, audio, graphics.
+- Time sync: the guest clock drifts after the host sleeps.
+- Console resize, nested virtualization, x86_64 guests.
+
+## License
+
+A license has not been chosen.
