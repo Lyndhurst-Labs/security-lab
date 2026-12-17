@@ -1,0 +1,51 @@
+# Local VM state: images, downloads, instances, logs. Never commit.
+/.lab/
+
+# Disk images, media and archives, wherever they end up
+*.raw
+*.img
+*.iso
+*.qcow2
+*.vmdk
+*.dmg
+*.efivars
+*.tar
+*.tar.*
+*.tgz
+*.deb
+
+# Logs, captures and evaluation output
+*.log
+*.pcap
+*.pcapng
+/out/
+/artifacts/
+/reports/
+
+# Third-party source under evaluation
+/third_party/
+/vendor/
+/targets/
+
+# Credentials
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+id_ecdsa*
+credentials*
+.netrc
+.aws/
+.ssh/
+
+# Tooling
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+.idea/
+.vscode/
