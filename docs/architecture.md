@@ -18,15 +18,15 @@ An ARM64 Linux VM on Apple Silicon for evaluating potentially malicious software
 
 The VM gets three devices: a raw disk (`virtio-blk`), a serial console on a pty (`virtio-serial,pty`) and `virtio-rng`. Nothing else is rendered (`labvm/vm.py`, `render_argv`), and the allowlist in `labvm/verify.py` rejects anything else.
 
-Guest: Debian 13 genericcloud image, kernel 6.12. Docker Engine 26.1.5, Compose 2.26.1 and buildx 0.13.1 come from Debian, pinned through snapshot.debian.org (main and security). Docker's own newer packages were not used because Debian's can be verified offline against keys already in the image, and come from a frozen, dated archive.
+Guest: Debian 13 genericcloud image, kernel 6.12. Docker Engine 29.10.2, containerd 2.4.3, Compose 5.8.1 and buildx 0.39.1 come from Docker's own apt repository (`download.docker.com`, trixie, stable). Debian 13 ships Engine 26.1.5 with no newer backport, and software we want to evaluate needs Engine 28 or newer. Docker's `.deb` files are pinned by sha256; Docker's signature is checked when the pins are taken, not at build time, because its index is not a frozen archive (see SECURITY.md). Their Debian dependencies and everything else come from Debian, pinned through snapshot.debian.org (main and security).
 
 ## How it fits together
 
-- **Provisioning has no NIC either.** The host downloads and verifies everything. The build VM gets a seed ISO and a package tar as extra disks, installs from a local repository (apt checks the signatures), and shuts down. Those extra disks exist only in the build VM, never in a lab instance.
+- **Provisioning has no NIC either.** The host downloads and verifies everything. The build VM gets a seed ISO and a package tar as extra disks, installs Docker's `.deb` files by path and their dependencies from a local Debian repository (apt checks the signatures), and shuts down. Those extra disks exist only in the build VM, never in a lab instance.
 - **Baseline and instances.** The result is a read-only baseline (disk plus EFI variables). Instances are APFS clones (`cp -c`), so creating or resetting one takes about a second. Reset replaces an instance's files with fresh clones.
 - **Digest.** The baseline is recorded with `lab-sparse-sha256-v1`: a sha256 over the file size and each data extent (offset, length, bytes), skipping holes. A 32 GiB mostly empty disk hashes in seconds. It is not the plain sha256 of the file, but any change in content, size or layout changes it.
 - **Console.** The shell and the verify probe use the serial console through a pty owned by vfkit. There is no helper daemon, no SSH and no agent in the guest. Guest output passes through an allowlist filter before it reaches the user's terminal.
-- **containerd.** The CRI plugin is disabled in the baseline because it opened a loopback TCP listener in the guest. Docker does not use it.
+- **containerd.** The CRI plugin (`io.containerd.grpc.v1.cri`) is disabled in the baseline because it opened a loopback TCP listener in the guest (seen with containerd 1.7). Docker does not use it. Engine 29 stores images in containerd (overlayfs snapshotter).
 
 ## Consequences
 
@@ -42,4 +42,4 @@ Guest: Debian 13 genericcloud image, kernel 6.12. Docker Engine 26.1.5, Compose 
 - No console resize (set it with `stty`).
 - No nested virtualization.
 - arm64 only.
-- Docker Engine is 26.1.5 and cannot be upgraded without a new pinned package set; software that needs Engine 28 or newer does not work here (see `artex-compatibility.md`).
+- Docker versions are fixed by the pins; a newer Docker needs a pin update (README, "Updating pins").

@@ -2,11 +2,15 @@
 # One-time baseline provisioning inside the build VM, which has no network
 # device. Packages come from a local copy of signed Debian repositories that
 # the host fetched and pinned; apt verifies the InRelease signatures itself.
+# Docker's packages are .deb files pinned by sha256 on the host and installed
+# by path. Only in resolve mode (pin time) is Docker's repository configured,
+# so that apt checks its signature before the host pins anything from it.
 set -eu
 SEED=/run/labseed
 # shellcheck source=/dev/null
 . "$SEED/build.env"
-: "${MODE:?}" "${NONCE:?}" "${PACKAGES:?}" "${REPOS:?}"
+: "${MODE:?}" "${NONCE:?}" "${PACKAGES:?}" "${REPOS:?}" "${DOCKER_REPO:?}" "${DOCKER_KEY:?}" \
+    "${DOCKER_PACKAGES:?}" "${DOCKER_DEBS?}"
 REPO=/var/lib/lab-repo
 APT_OPTS="-o Acquire::By-Hash=no -o Acquire::Languages=none -o Dpkg::Options::=--force-confold"
 export DEBIAN_FRONTEND=noninteractive
@@ -21,22 +25,32 @@ for r in $REPOS; do
     printf 'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg check-valid-until=no] file:%s/%s %s main\n' \
         "$REPO" "${r%%:*}" "${r#*:}"
 done > /etc/apt/sources.list.d/lab-local.list
+if [ "$MODE" = resolve ]; then
+    # Docker's live index: apt verifies InRelease against the pinned key, and Packages against InRelease.
+    # shellcheck disable=SC2086
+    set -- $DOCKER_REPO     # media directory, suite, component
+    printf 'deb [arch=arm64 signed-by=%s/%s] file:%s/%s %s %s\n' "$REPO" "$DOCKER_KEY" "$REPO" "$1" "$2" "$3" \
+        > /etc/apt/sources.list.d/lab-docker.list
+fi
 # shellcheck disable=SC2086
 apt-get $APT_OPTS update
 
 if [ "$MODE" = resolve ]; then
     # shellcheck disable=SC2086
-    apt-get $APT_OPTS -qq --print-uris install --no-install-recommends $PACKAGES > /run/lab-uris
+    apt-get $APT_OPTS -qq --print-uris install --no-install-recommends $PACKAGES $DOCKER_PACKAGES > /run/lab-uris
     sed 's/^/LAB-URI /' /run/lab-uris
     echo "LAB-RESOLVE-OK $NONCE"
     exit 0
 fi
 
+debs=
+for d in $DOCKER_DEBS; do debs="$debs $REPO/$d"; done
+[ -n "$debs" ]
 # shellcheck disable=SC2086
-apt-get $APT_OPTS install -y --no-install-recommends $PACKAGES
+apt-get $APT_OPTS install -y --no-install-recommends $debs $PACKAGES
 log "containerd: disabling the CRI plugin (unused by Docker; it listens on loopback TCP)"
 mkdir -p /etc/containerd
-printf 'version = 2\ndisabled_plugins = ["io.containerd.grpc.v1.cri"]\n' > /etc/containerd/config.toml
+printf 'version = 3\ndisabled_plugins = ["io.containerd.grpc.v1.cri"]\n' > /etc/containerd/config.toml
 systemctl restart containerd docker
 systemctl is-active --quiet docker
 

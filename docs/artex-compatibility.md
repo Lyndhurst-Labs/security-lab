@@ -2,20 +2,32 @@
 
 Text-only review of `BaaRai/ARTEX` at commit `9c5069c6534391fd9ee656457cd8d53c6e9aa185` (branch `main`) on 2026-12-17. Files were read through the GitHub API and base-image manifests through the public registry endpoint (no layers pulled). **Nothing was cloned, installed, built, pulled or run. No ARTEX code was fetched for or run in the VM.** Citations are `path:line` at that commit. "Inference" marks conclusions that are not repo statements.
 
-Target: Debian 13 arm64 guest, Docker Engine 26.1.5, Compose 2.26.1, 4 vCPU / 8 GiB / 32 GiB, no network device, serial console only.
+Target: Debian 13 arm64 guest, Docker Engine 29.10.2 (Docker's own packages, since 2026-12-18; before that Debian's 26.1.5), containerd 2.4.3, Compose 5.8.1, buildx 0.39.1, 4 vCPU / 8 GiB / 32 GiB, no network device, serial console only.
 
-## Measured in this guest (2026-12-17, generic Docker and kernel commands)
+## Measured in this guest (generic Docker and kernel commands only; nothing from ARTEX)
 
-- Kernel 6.12.121. Landlock is listed as active ("landlock: Up and running"). The ABI version was not queried.
+2026-12-18, Engine 29.10.2 baseline:
+
+- `docker version`: client and server 29.10.2, API 1.57 (server minimum 1.40), containerd v2.4.3, runc 1.5.3, docker-init 0.19.0, linux/arm64. `docker compose version`: v5.8.1. `docker buildx version`: v0.39.1.
+- `docker info`: storage driver `overlayfs` with `driver-type: io.containerd.snapshotter.v1` (the containerd image store), cgroup version 2, cgroup driver systemd.
+- No TCP listener from dockerd or containerd (`ss -ltnp`). `ctr plugins ls` does not list the CRI gRPC plugin (`io.containerd.grpc.v1.cri`); the `io.containerd.cri.v1` images and runtime plugins are loaded.
+- `docker network create --internal -o com.docker.network.bridge.gateway_mode_ipv4=isolated` succeeds. `docker network inspect` records the option, and the IPAM config has a subnet (172.18.0.0/16) but no gateway. `ip -4 addr show` on the bridge shows no IPv4 address. The same with `-o com.docker.network.bridge.inhibit_ipv4=true` added: succeeds, both options recorded, no gateway, no bridge IPv4 address.
+- Negative control: `gateway_mode_ipv4=bogus` is rejected: `failed to parse com.docker.network.bridge.gateway_mode_ipv4 value: bogus (unknown gateway mode bogus)`. The engine now parses the option, where 26.1.5 accepted `isolated` silently.
+- Reachability, with a `lab/busybox:local` container on each network. On both isolated variants there is no gateway to ping: the container itself is given the subnet's first address (172.18.0.1), and its only route is the on-link subnet. From the guest's root namespace, `ip route get` to that container answers "Network is unreachable" and ping fails. Control (plain `--internal`): the bridge has 172.18.0.1, the container pings it, and the guest pings the container.
+- The test networks were removed afterwards.
+
+2026-12-17, Engine 26.1.5 baseline (superseded):
+
+- Kernel 6.12.121. Landlock is listed as active ("landlock: Up and running"). The ABI version was not queried. The kernel and image are unchanged in the 2026-12-18 baseline.
 - Free space about 30 GiB of the default 32 GiB disk; about 7.5 GiB of 8 GiB RAM available; no `/dev/kvm`.
-- Docker 26.1.5 **accepts** `gateway_mode_ipv4=isolated` together with `inhibit_ipv4=true` on an internal bridge, with no error, and records both options. In that test the bridge had no IPv4 address. Docker documents `isolated` mode as new in Engine 28, so 26.1.5 should be assumed not to implement it (inference).
+- Docker 26.1.5 **accepted** `gateway_mode_ipv4=isolated` together with `inhibit_ipv4=true` on an internal bridge, with no error, and recorded both options. In that test the bridge had no IPv4 address. Docker documents `isolated` mode as new in Engine 28, so 26.1.5 should be assumed not to implement it (inference).
 
 ## Summary
 
 | Area | Finding | Impact here | Status |
 |---|---|---|---|
 | ARM64 | Dockerfiles select arm64 builds and checksums; base images and the four main GHCR images (0.7.1, 0.7.2) list linux/arm64 | Native | ok |
-| Docker version | Docs require Engine 28+ for task networks; guest has 26.1.5, which accepts the options silently | Isolation weaker than ARTEX documents, with no error | blocker |
+| Docker version | Docs require Engine 28+ for task networks; guest has 29.10.2, which parses the gateway mode and applies `isolated` (measured with generic commands) | Requirement met; not tested with ARTEX itself | ok |
 | Build egress | Source build downloads npm, Go modules, apt, pip, GitHub releases, Chromium | Cannot build in the guest | blocker |
 | Runtime egress | LLM API is required for exploration; scans need targets | Autonomous testing cannot run offline | blocker |
 | Docker socket | Mounted into the runner only; root-equivalent on the Docker host | Contained by the VM boundary only | needs work |
@@ -42,9 +54,9 @@ Self-hosted AI penetration-testing system, model-agnostic, described as a commun
 
 - `INSTALL.md:10,15` says Engine 24+, Compose v2, buildx. `docs/SANDBOX.md:29-31` and `docker-compose.jepa.yml:7-8,144-145` say task bridges need Engine 28+ and that setup stops if the daemon rejects the isolation or a legacy bridge lacks it.
 - The runner creates each task network with `com.docker.network.bridge.gateway_mode_ipv4=isolated`, `gateway_mode_ipv6=isolated` and `inhibit_ipv4=true` (`sandbox/docker.go:457-459,511-512`), and refuses to attach a worker to an existing task network lacking them (`sandbox/docker.go:489-491`). That check compares the recorded option strings.
-- **Silent weakening risk.** Engine 26.1.5 accepts and records these options (measured above). The runner's check would then likely pass while the engine, which is assumed not to implement `isolated`, provides weaker isolation than ARTEX documents. There would be no setup failure. No fallback, version check or environment switch was found in `sandbox/docker.go`.
-- **Requirement before any evaluation: Engine 28+ in the baseline.**
-- No minimum Compose version is stated (`install.sh:91-113`); not verified against 2.26.1.
+- **Silent weakening risk, resolved by the Engine 29 baseline.** Engine 26.1.5 accepted and recorded these options silently (measured above), so the runner's check would likely have passed with weaker isolation than ARTEX documents. No fallback, version check or environment switch was found in `sandbox/docker.go`. Engine 29.10.2 rejects an unknown gateway mode and, with `isolated`, leaves the bridge without an IPv4 address and the guest without a route to the container (measured above). That this is the behavior ARTEX expects is inference. `gateway_mode_ipv6` was not measured.
+- **Engine 28+ in the baseline: done** (29.10.2, 2026-12-18).
+- No minimum Compose version is stated (`install.sh:91-113`); not verified against 5.8.1.
 - Stack: long-running `postgres`, `artex`, `artex-runner`; build-only `artex-worker`, `artex-egress-proxy` instantiated per task, each with a per-task network (`docker-compose.yml:10-233`; `docs/SANDBOX.md:21-37`). Named networks: `runner-net` and `capture-net` (internal), `egress-net` (bridge) (`docker-compose.yml:235-244`). The build-only images must be built first (`INSTALL.md:61-63`).
 - The Docker socket is mounted into `artex-runner` only (`docker-compose.yml:162`; `docs/SANDBOX.md:14-17`). Whoever can speak to it can start a privileged container with the filesystem bind-mounted, whatever `cap_drop` says. The runner code does not do this; a compromised runner could. Here the Docker host is the guest, so the VM boundary is the only containment.
 
@@ -82,11 +94,11 @@ Self-hosted AI penetration-testing system, model-agnostic, described as a commun
 In order:
 
 1. **Explicit human approval.** Nothing from ARTEX is fetched, built or run until then.
-2. **Engine 28+ in the baseline**, as pinned, verified packages, with the verify checks and tests still passing.
+2. **Engine 28+ in the baseline: done** 2026-12-18. Engine 29.10.2 from Docker's repository, pinned and verified (SECURITY.md), with all 21 verify checks passing.
 3. **A read-only, host-verified media import path.** This is a new device type, so it needs its own allowlist entry, host and guest checks, and positive controls (AGENTS.md).
 4. **Pinned arm64 images as tarballs.** On a trusted host: check out a release tag, build or pull arm64 images, `docker save`, record digests; `docker load` in the guest and compare. Include `artex-worker:local` and `artex-egress-proxy:local` (`docker-compose.yml:176-177`) and a trimmed compose file based on `docker-compose.ghcr.yml`.
 5. **A stub model endpoint and a synthetic target inside the guest.** Scope configuration must exclude everything else.
 6. **Dummy secrets** for the database, runner token and LLM key; leave `ARTEX_UPDATE_CHECK`, OTLP and S3 unset.
 7. **Driving the UI from the console** (text browser or `curl`), with no port forwarding.
 
-Open questions: arm64 behavior of JEPA and MCP-REA images, runner behavior when `egress-net` has no route, whether `docker compose up` starts without a registry, and the real disk footprint.
+Open questions: arm64 behavior of JEPA and MCP-REA images, runner behavior when `egress-net` has no route, whether `docker compose up` starts without a registry, whether `docker load` of tarballs saved elsewhere behaves as expected with the containerd image store, and the real disk footprint.

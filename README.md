@@ -12,7 +12,7 @@ It is a thin Python wrapper (standard library only) around [vfkit](https://githu
 - About 5 GB free, plus up to `disk_gib` (default 32) if the guest fills its disk.
 - Command line tools, for `/usr/bin/python3` (3.9). Everything else used is part of macOS (`curl`, `tar`, `hdiutil`, `codesign`, `lsof`).
 - No Homebrew, no sudo. Nothing is installed outside this directory.
-- The first `make create` downloads from `github.com`, `cloud.debian.org` and `snapshot.debian.org` on the host. The VM never has network access.
+- The first `make create` downloads from `github.com`, `cloud.debian.org`, `snapshot.debian.org` and `download.docker.com` on the host. The VM never has network access.
 
 ## Quick start
 
@@ -82,7 +82,7 @@ Makefile, bin/lab      entry points (bin/lab runs under /usr/bin/python3 -I)
 labvm/                 core.py paths and pins, build.py baseline, vm.py vfkit, verify.py checks, console.py shell, cli.py
 guest/                 user-data, provision.sh (baseline build), probe.sh (guest probe)
 lab.json               CPU, memory, disk limits
-image.lock.json        pinned vfkit, Debian image, package repositories and .deb files
+image.lock.json        pinned vfkit, Debian image, package repositories, Docker versions and .deb files
 tests/                 test_unit.py, test_e2e.py
 docs/                  architecture.md, artex-compatibility.md
 .lab/                  all local state (git-ignored): downloads, baseline, instances
@@ -90,10 +90,10 @@ docs/                  architecture.md, artex-compatibility.md
 
 ## Updating pins
 
-Everything fetched is pinned in `image.lock.json`.
+Everything `make create` fetches is pinned in `image.lock.json`.
 
-1. Edit the entries you want to change: `vfkit` (url, sha256, team_id), `image` (url, sha512), `repos` (snapshot URL, `inrelease_sha256`, `packages_sha256`). Take the hashes from files you downloaded yourself over HTTPS.
-2. Run `make lock-packages`. It boots a network-less VM, lets apt resolve the package list against the pinned repositories, and rewrites the `debs` list.
+1. Edit the entries you want to change: `vfkit` (url, sha256, team_id), `image` (url, sha512), `repos` (snapshot URL, `inrelease_sha256`, `packages_sha256`), `docker.packages` (exact versions from Docker's repository, for example the newest `5:29.x` for trixie), `docker.key_url` and `docker.key_sha256` (Docker's signing key; `key_fingerprint` is informational). Take the hashes from files you downloaded yourself over HTTPS.
+2. Run `make lock-packages`. It also fetches Docker's current `InRelease` and arm64 `Packages` index (unpinned, because Docker changes them with every release). It boots a network-less VM in which apt checks Docker's signature with the pinned key and resolves the Debian packages and the exact Docker versions together. It then rewrites the `debs` list, taking each Docker `.deb`'s sha256 from the index the VM verified. It fails if apt cannot verify a repository or if the Docker packages resolved are not exactly the pinned ones.
 3. Review `git diff image.lock.json`, then `make create` (the baseline rebuilds because its inputs changed) and `make test-e2e`.
 
 ## Not supported
@@ -107,4 +107,4 @@ Everything fetched is pinned in `image.lock.json`.
 
 Copyright 2026 Lyndhurst Labs. Licensed under the [Apache License, Version 2.0](LICENSE).
 
-The license covers the files in this repository. The software that `make create` downloads (vfkit, the Debian image and packages) is not part of this repository and keeps its own licenses.
+The license covers the files in this repository. The software that `make create` downloads (vfkit, the Debian image and packages, Docker's packages) is not part of this repository and keeps its own licenses.

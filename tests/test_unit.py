@@ -1,6 +1,8 @@
 """Fast unit tests: no VM, no network. Run with `make test`."""
+import gzip
 import io
 import json
+import lzma
 import os
 import shutil
 import subprocess
@@ -85,10 +87,19 @@ class ConfigTests(LabTestCase):
                 core.load_config(self.write(data))
 
 
+def docker_deb(lock):
+    return next(d for d in lock['debs'] if d['repo'] == 'docker')
+
+
 class LockTests(LabTestCase):
     def test_repo_lock_is_valid_and_complete(self):
         self.assertTrue(self.lock['debs'])
         self.assertEqual(self.lock['vfkit']['team_id'], 'HYSCB8KRL2')
+        # every pinned Docker package has exactly its pinned version among the .deb files, and nothing else
+        files = sorted(d['path'].rsplit('/', 1)[1] for d in self.lock['debs'] if d['repo'] == 'docker')
+        want = sorted(f"{n}_{v.split(':', 1)[-1]}_arm64.deb" for n, v in self.lock['docker']['packages'].items())
+        self.assertEqual(files, want)
+        self.assertFalse([d for d in self.lock['debs'] if 'docker.io' in d['path'] or 'containerd_' in d['path']])
 
     def test_tampered_locks_rejected(self):
         good = json.loads(core.LOCKFILE.read_text())
@@ -100,7 +111,41 @@ class LockTests(LabTestCase):
                  lambda l: l['debs'][0].update(path='pool/../../etc/passwd.deb'),
                  lambda l: l['debs'][0].update(repo='elsewhere'),
                  lambda l: l['debs'][0].update(size='1'),
-                 lambda l: l.update(packages=['docker.io; rm -rf /'])]
+                 lambda l: l.update(packages=['docker.io; rm -rf /']),
+                 lambda l: l.pop('docker'),
+                 lambda l: l.update(docker=[]),
+                 lambda l: l['repos'][0].update(name='docker'),
+                 lambda l: l['docker'].update(url='http://download.docker.com/linux/debian'),
+                 lambda l: l['docker'].update(url="https://download.docker.com/linux/debian'; reboot; '"),
+                 lambda l: l['docker'].update(url='https://download.docker.com/linux/../debian'),
+                 lambda l: l['docker'].update(url='https://download.docker.com/linux/debian?x=1'),
+                 lambda l: l['docker'].update(key_url='http://download.docker.com/linux/debian/gpg'),
+                 lambda l: l['docker'].update(key_url=None),
+                 lambda l: l['docker'].update(key_sha256='0' * 63),
+                 lambda l: l['docker'].update(key_sha256='A' * 64),
+                 lambda l: l['docker'].update(key_fingerprint='9dc858229fc7dd38854ae2d88d81803c0ebfcd88'),
+                 lambda l: l['docker'].update(key_fingerprint=int('9' * 40)),
+                 lambda l: l['docker'].update(suite="trixie'"),
+                 lambda l: l['docker'].update(suite='../x'),
+                 lambda l: l['docker'].update(component='stable test'),
+                 lambda l: l['docker'].update(component=''),
+                 lambda l: l['docker'].update(packages={}),
+                 lambda l: l['docker'].update(packages=['docker-ce']),
+                 lambda l: l['docker']['packages'].update({"docker-ce'": '1.0'}),
+                 lambda l: l['docker']['packages'].update({'docker-ce': "5:29.0'; reboot; '"}),
+                 lambda l: l['docker']['packages'].update({'docker-ce': '29.0 x'}),
+                 lambda l: l['docker']['packages'].update({'docker-ce': '$(reboot)'}),
+                 lambda l: l['docker']['packages'].update({'docker-ce': 29}),
+                 lambda l: docker_deb(l).update(path='dists/trixie/pool/stable/arm64/../../../x_arm64.deb'),
+                 lambda l: docker_deb(l).update(path="dists/trixie/pool/stable/arm64/x'y_arm64.deb"),
+                 lambda l: docker_deb(l).update(path='dists/trixie/pool/stable/arm64/sub/x_arm64.deb'),
+                 lambda l: docker_deb(l).update(path='dists/forky/pool/stable/arm64/x_arm64.deb'),
+                 lambda l: docker_deb(l).update(path='dists/trixie/pool/test/arm64/x_arm64.deb'),
+                 lambda l: docker_deb(l).update(path='pool/main/d/docker-ce/x_arm64.deb'),
+                 lambda l: l['debs'][-1].update(path='dists/trixie/pool/stable/arm64/x_arm64.deb'),
+                 lambda l: docker_deb(l).update(sha256=None),
+                 lambda l: docker_deb(l).update(path=None),
+                 lambda l: docker_deb(l).update(repo=['docker'])]
         for edit in edits:
             lock = json.loads(json.dumps(good))
             edit(lock)
@@ -108,6 +153,146 @@ class LockTests(LabTestCase):
             p.write_text(json.dumps(lock))
             with self.subTest(edit=edit), self.assertRaises(core.LabError):
                 core.load_lock(p)
+
+
+DOCKER_INDEX = '''Package: docker-ce
+Version: 5:29.0.0-1~debian.13~trixie
+Depends: containerd.io (>= 2.1.5)
+Filename: dists/trixie/pool/stable/arm64/docker-ce_29.0.0-1~debian.13~trixie_arm64.deb
+Size: 1000
+SHA256: {a}
+Description: engine
+ continuation line: not a field
+
+Package: containerd.io
+Version: 2.4.3-1~debian.13~trixie
+Filename: dists/trixie/pool/stable/arm64/containerd.io_2.4.3-1~debian.13~trixie_arm64.deb
+Size: 2000
+SHA256: {b}
+
+Package: docker-ce-rootless-extras
+Version: 5:29.0.0-1~debian.13~trixie
+Filename: dists/trixie/pool/stable/arm64/docker-ce-rootless-extras_29.0.0-1~debian.13~trixie_arm64.deb
+Size: 3000
+SHA256: {c}
+'''.format(a='a' * 64, b='b' * 64, c='c' * 64)
+DEBIAN_INDEX = '''Package: busybox-static
+Version: 1:1.37.0-6+b9
+Filename: pool/main/b/busybox/busybox-static_1.37.0-6+b9_arm64.deb
+Size: 847552
+SHA256: {d}
+'''.format(d='d' * 64)
+URI = "LAB-URI 'file:/var/lib/lab-repo/{}' {} 1 MD5Sum:00\r\n"
+CONSOLE = (URI.format('docker/dists/trixie/pool/stable/arm64/containerd.io_2.4.3-1%7edebian.13%7etrixie_arm64.deb', 'c')
+           + URI.format('docker/dists/trixie/pool/stable/arm64/docker-ce_29.0.0-1%7Edebian.13%7Etrixie_arm64.deb', 'd')
+           + URI.format('debian/pool/main/b/busybox/busybox-static_1.37.0-6%2bb9_arm64.deb', 'b'))
+
+
+class DockerRepoTests(LabTestCase):
+    """Docker's own apt repository: pinned .deb files at build time, signed live index at pin time."""
+
+    def setUp(self):
+        super().setUp()
+        self.idx = self.tmp / 'idx'
+        self.idx.mkdir()
+        (self.idx / 'Packages').write_text(DOCKER_INDEX)
+        with lzma.open(self.idx / 'Packages.xz', 'wt') as f:
+            f.write(DEBIAN_INDEX)
+        self.files = [(None, self.idx / 'Packages.xz', None, 'debian/dists/trixie/main/binary-arm64/Packages.xz'),
+                      (None, self.idx / 'Packages', None, 'docker/dists/trixie/stable/binary-arm64/Packages')]
+        self.synthetic = json.loads(json.dumps(self.lock))
+        self.synthetic['docker']['packages'] = {'docker-ce': '5:29.0.0-1~debian.13~trixie',
+                                                'containerd.io': '2.4.3-1~debian.13~trixie'}
+
+    def test_build_media_is_pinned_debs_only(self):
+        files = build.repo_files(self.lock)
+        docker = [f for f in files if f[3].startswith('docker/')]
+        self.assertEqual(len(docker), len(self.lock['docker']['packages']))
+        for url, local, digest, rel in docker:
+            self.assertRegex(url, r'^https://download\.docker\.com/linux/debian/dists/trixie/pool/stable/arm64/'
+                                  r'[^/]+_arm64\.deb$')
+            self.assertEqual(url.split('/linux/debian/', 1)[1], rel.split('/', 1)[1])
+            self.assertEqual(local, core.LAB / 'downloads' / 'repo' / rel)
+        for url, _, digest, rel in files:      # build time uses only files pinned in the lock
+            self.assertRegex(digest, '^[0-9a-f]{64}$', url)
+            self.assertFalse(rel.startswith('docker/') and not rel.endswith('.deb'), rel)   # no Docker index
+
+    def test_resolve_media_has_pinned_key_and_no_debs(self):
+        files = build.repo_files(self.lock, with_debs=False)
+        self.assertFalse([f for f in files if f[3].endswith('.deb')])
+        (key,) = [f for f in files if f[3].startswith('docker/')]
+        self.assertEqual(key, ('https://download.docker.com/linux/debian/gpg', core.LAB / 'downloads' / 'repo' /
+                               'docker/docker.asc', self.lock['docker']['key_sha256'], 'docker/docker.asc'))
+        self.assertEqual(build.docker_index(self.lock), [
+            ('https://download.docker.com/linux/debian/dists/trixie/InRelease', 'docker/dists/trixie/InRelease'),
+            ('https://download.docker.com/linux/debian/dists/trixie/stable/binary-arm64/Packages',
+             'docker/dists/trixie/stable/binary-arm64/Packages')])
+
+    def test_build_env(self):
+        env = build.build_env('provision', 'n0nce', self.lock)
+        debs = ' '.join(f"docker/{d['path']}" for d in self.lock['debs'] if d['repo'] == 'docker')
+        pkgs = ' '.join(f'{n}={v}' for n, v in sorted(self.lock['docker']['packages'].items()))
+        want = {'MODE': 'provision', 'NONCE': 'n0nce', 'PACKAGES': 'iptables busybox-static',
+                'REPOS': 'debian:trixie debian-security:trixie-security', 'DOCKER_REPO': 'docker trixie stable',
+                'DOCKER_KEY': 'docker/docker.asc', 'DOCKER_PACKAGES': pkgs, 'DOCKER_DEBS': debs}
+        self.assertEqual(env, ''.join(f"{k}='{v}'\n" for k, v in want.items()))
+        self.assertIn('docker-ce=5:', pkgs)
+        # what sh actually sees when provision.sh sources it
+        (self.tmp / 'build.env').write_text(env)
+        out = subprocess.run(['/bin/sh', '-c', '. "$1"; printf "%s\\n" "$MODE" "$NONCE" "$PACKAGES" "$REPOS" '
+                              '"$DOCKER_REPO" "$DOCKER_KEY" "$DOCKER_PACKAGES" "$DOCKER_DEBS"', 'sh',
+                              str(self.tmp / 'build.env')], capture_output=True, text=True, env={})
+        self.assertEqual(out.stdout.split('\n')[:-1], list(want.values()))
+
+    def test_build_env_refuses_quotes_even_past_load_lock(self):
+        for edit in (lambda l: l.update(packages=["x'; reboot; '"]),
+                     lambda l: l['docker']['packages'].update({'docker-ce': "1'\nMODE=x"}),
+                     lambda l: docker_deb(l).update(path='dists/x/$(reboot).deb')):
+            lock = json.loads(json.dumps(self.lock))
+            edit(lock)
+            with self.subTest(edit=edit), self.assertRaises(core.LabError):
+                build.build_env('provision', 'n', lock)
+
+    def test_packages_index_formats(self):
+        with gzip.open(self.idx / 'Packages.gz', 'wt') as f:
+            f.write(DOCKER_INDEX)
+        plain, gz = build.packages_index(self.idx / 'Packages'), build.packages_index(self.idx / 'Packages.gz')
+        self.assertEqual(plain, gz)
+        st = plain['dists/trixie/pool/stable/arm64/docker-ce_29.0.0-1~debian.13~trixie_arm64.deb']
+        self.assertEqual((st['Package'], st['Version'], st['SHA256'], st['Size']),
+                         ('docker-ce', '5:29.0.0-1~debian.13~trixie', 'a' * 64, '1000'))
+        self.assertEqual(len(plain), 3)
+        self.assertEqual(list(build.packages_index(self.idx / 'Packages.xz')),
+                         ['pool/main/b/busybox/busybox-static_1.37.0-6+b9_arm64.deb'])
+
+    def test_pin_debs_parses_docker_uris(self):
+        debs = build.pin_debs(CONSOLE, self.files, self.synthetic)
+        self.assertEqual(debs, [
+            {'repo': 'docker', 'path': 'dists/trixie/pool/stable/arm64/containerd.io_2.4.3-1~debian.13~trixie_arm64.deb',
+             'sha256': 'b' * 64, 'size': 2000},
+            {'repo': 'docker', 'path': 'dists/trixie/pool/stable/arm64/docker-ce_29.0.0-1~debian.13~trixie_arm64.deb',
+             'sha256': 'a' * 64, 'size': 1000},
+            {'repo': 'debian', 'path': 'pool/main/b/busybox/busybox-static_1.37.0-6+b9_arm64.deb',
+             'sha256': 'd' * 64, 'size': 847552}])
+        lock = dict(self.synthetic, debs=debs)
+        p = self.tmp / 'lock.json'
+        p.write_text(json.dumps(lock))
+        self.assertEqual(core.load_lock(p)['debs'], debs)
+
+    def test_pin_debs_refusals(self):
+        extra = URI.format('docker/dists/trixie/pool/stable/arm64/docker-ce-rootless-extras_29.0.0-1%7edebian.13'
+                           '%7etrixie_arm64.deb', 'x')
+        missing = URI.format('docker/dists/trixie/pool/stable/arm64/docker-ce_9.9.9_arm64.deb', 'x')
+        other = json.loads(json.dumps(self.synthetic))
+        other['docker']['packages']['docker-ce'] = '5:29.0.1-1~debian.13~trixie'
+        cases = {'unpinned Docker package': (CONSOLE + extra, self.synthetic),
+                 'pinned package not resolved': (CONSOLE.split('\n', 1)[1], self.synthetic),
+                 'different version': (CONSOLE, other),
+                 'not in the index': (CONSOLE + missing, self.synthetic),
+                 'no URIs': ('nothing\n', self.synthetic)}
+        for label, (console, lock) in cases.items():
+            with self.subTest(label), self.assertRaises(core.LabError):
+                build.pin_debs(console, self.files, lock)
 
 
 class FilterTests(unittest.TestCase):

@@ -21,6 +21,7 @@ LAUNCH_ENV = {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin'}   # the only env vfkit ge
 XPC_EXE = ('/System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/'
            'com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine')
 HEX = re.compile(r'^[0-9a-f]+$')
+DOCKER = 'docker'                   # repo name of Docker's apt repository in the lock and package media
 
 
 class LabError(Exception):
@@ -121,9 +122,26 @@ def load_lock(path=None):
         _need(digest(r.get('inrelease_sha256'), 64) and digest(r.get('packages_sha256'), 64), 'repo digests')
         names.add(r['name'])
     _need(names and all(re.fullmatch(r'[a-z0-9.+-]+', p) for p in lock.get('packages', [])), 'packages')
+    dk = lock.get('docker')
+    _need(isinstance(dk, dict) and DOCKER not in names, 'docker section')
+    s = lambda k: dk.get(k) if isinstance(dk.get(k), str) else ''  # noqa: E731
+    url = r'https://[a-z0-9.-]+(/[A-Za-z0-9._-]+)*'
+    _need(re.fullmatch(url, s('url')) and re.fullmatch(url, s('key_url')) and '..' not in s('url') + s('key_url'),
+          'docker url/key_url')
+    _need(digest(s('key_sha256'), 64) and re.fullmatch(r'[0-9A-F]{40}', s('key_fingerprint')),
+          'docker key_sha256/key_fingerprint')
+    _need(re.fullmatch(r'[a-z]+', s('suite')) and re.fullmatch(r'[a-z]+', s('component')), 'docker suite/component')
+    pk = dk.get('packages')
+    _need(isinstance(pk, dict) and pk and all(
+        re.fullmatch(r'[a-z0-9][a-z0-9.+-]*', n) and isinstance(v, str)
+        and re.fullmatch(r'([0-9]+:)?[0-9][A-Za-z0-9.+~-]*', v) for n, v in pk.items()), 'docker packages')
+    docker_path = re.escape(f"dists/{dk['suite']}/pool/{dk['component']}/arm64/") + r'[A-Za-z0-9._+~-]+_arm64\.deb'
     for d in lock.get('debs', []):
-        _need(d.get('repo') in names and digest(d.get('sha256'), 64) and type(d.get('size')) is int, 'deb entry')
-        _need(re.fullmatch(r'pool/[A-Za-z0-9._+~/-]+\.deb', d.get('path', '')) and '..' not in d['path'], 'deb path')
+        _need(isinstance(d, dict) and isinstance(d.get('repo'), str) and d['repo'] in names | {DOCKER}
+              and digest(d.get('sha256'), 64) and type(d.get('size')) is int and isinstance(d.get('path'), str),
+              'deb entry')
+        path = docker_path if d['repo'] == DOCKER else r'pool/[A-Za-z0-9._+~/-]+\.deb'
+        _need(re.fullmatch(path, d.get('path', '')) and '..' not in d['path'], 'deb path')
     return lock
 
 

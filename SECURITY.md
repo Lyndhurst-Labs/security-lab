@@ -30,7 +30,8 @@ Acquisition happens on the host, before the guest exists.
 
 - **vfkit**: downloaded over HTTPS, accepted only if its sha256 equals the pin and `codesign` accepts it against the pinned Developer ID team. Both are re-checked at every start (`H-BINARY`).
 - **Debian image**: pinned SHA-512 of the cloud image. The pin was taken over HTTPS from the upstream site, so it is trust on first use: upstream publishes no signature file at that path.
-- **Packages**: each `.deb` is pinned by sha256, and apt inside the network-less build VM also verifies the `InRelease` signatures of the Debian and Debian-security snapshot repositories, using the keyring already in the image. The repositories are frozen snapshots, so `check-valid-until=no` is set and freshness is not enforced.
+- **Debian packages**: each `.deb` is pinned by sha256, and apt inside the network-less build VM also verifies the `InRelease` signatures of the Debian and Debian-security snapshot repositories, using the keyring already in the image. The repositories are frozen snapshots, so `check-valid-until=no` is set and freshness is not enforced.
+- **Docker packages**: Docker Engine, CLI, containerd, Compose and buildx come from Docker's own apt repository (`download.docker.com`), so Docker Inc. is a trusted supplier. Docker's index changes with every release and cannot be pinned, so its signature is checked at pin time: `make lock-packages` gives the network-less resolve VM Docker's current `InRelease` and `Packages`, and apt there verifies them against Docker's signing key, which is pinned by sha256 in the lock (fingerprint recorded). The host then pins each Docker `.deb` by the sha256 from that verified index. At build time only that sha256 is checked; no Docker index or signature is used. The key itself was taken over HTTPS, trust on first use. When it was pinned, its fingerprint matched the copy of Docker's release key on keyserver.ubuntu.com, which dates from 2017.
 - **Baseline**: the build VM has no network device. It receives a seed ISO and a package tar as extra disks. The finished disk is stored read-only with a content digest (`lab-sparse-sha256-v1`, a hash over size and data extents, not a plain sha256) that is checked before every create, reset and start.
 
 Provisioning is never done by weakening isolation. If a package is missing, the answer is to pin it, not to add a network.
@@ -51,6 +52,7 @@ Provisioning is never done by weakening isolation. If a package is missing, the 
 - Guest-side checks can be forged by guest root.
 - The guest can fill its disk limit on the host and use its CPU quota. Limits bound the damage; they do not prevent it.
 - The guest packages are frozen and will age. Pins need updating (README, "Updating pins").
+- A compromise of Docker's signing key or release process would reach the guest at the next pin update.
 - The baseline is not bit-for-bit reproducible (build timestamps, machine state). Inputs are pinned; output is digest-recorded, not rebuilt identically.
 - Terminal-emulator bugs may be reachable through the escape sequences the filter allows (cursor movement, erase, colors, alternate screen).
 - Other processes of the same user can open the console pty and read or change `.lab/`.
