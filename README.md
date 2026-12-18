@@ -105,4 +105,6 @@ Everything fetched is pinned in `image.lock.json`.
 
 ## License
 
-A license has not been chosen.
+Copyright 2026 Lyndhurst Labs. Licensed under the [Apache License, Version 2.0](LICENSE).
+
+The license covers the files in this repository. The software that `make create` downloads (vfkit, the Debian image and packages) is not part of this repository and keeps its own licenses.
