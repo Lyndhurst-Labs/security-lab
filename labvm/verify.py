@@ -320,7 +320,7 @@ def verify(name, quiet=False):
     cfg, lock = load_config(), load_lock()
     rec = running(name)
     if not rec:                     # an unrecorded VM may still be running; verify cannot see it
-        why = 'no recorded VM is running (see: make status)'
+        why = f'no recorded VM is running (see: make status NAME={name})'
         results = [Result(c, NOTRUN, why, 'host') for c in HOST]
         results += [Result(c, NOTRUN, why, 'guest') for c in GUEST_IDS]
     else:

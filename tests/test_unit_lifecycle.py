@@ -31,6 +31,23 @@ def quiet(fn, *a, **kw):
 POSITIVE_CLAIM = r'(?i)(?<!not )(verified|attested)|\bpass(ed)?\b'
 
 
+def start_note(name):
+    """The one line `start` writes when it could not verify a VM it found (and so did not stop)."""
+    return (f'{name}: NOT verified: this command did not start the VM it found, so it did not stop it; the VM may '
+            f'still be running (see: make status NAME={name}; to stop it: make stop NAME={name})\n')
+
+
+@contextlib.contextmanager
+def captured_stderr():
+    """stderr as a string, the start note included. The note goes straight to stderr's file descriptor,
+    past sys.stderr's buffer, so a redirect alone cannot see it: its writer is routed into the same
+    buffer, which keeps the order. The writer itself is tested on real pipes (NoteWriterTests) and in
+    real processes (StartExitCodeTests)."""
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err), mock.patch.object(cli, 'write_stderr_unbuffered', side_effect=err.write):
+        yield err
+
+
 class FakeProc:
     def __init__(self, wait_effects=()):
         self.pid, self.killed, self.waits = 999999, False, list(wait_effects)
@@ -68,48 +85,41 @@ class StartTests(LabTestCase):
             v.assert_called_once_with('lab')
             stop.assert_not_called()                     # someone else's running VM is left alone
 
-    def assert_one_note(self, err):
-        """stderr holds exactly one note about the VM start found, and it claims no more than start knows."""
-        notes = [line for line in err.splitlines() if line.startswith('lab: NOT verified: ')]
-        self.assertEqual(len(notes), 1, err)
-        for part in ('did not start', 'did not stop it', 'may still be running', '(see: make status NAME=lab;',
-                     'make stop NAME=lab)'):
-            self.assertIn(part, notes[0])
+    def assert_one_note(self, err, name='lab'):
+        """stderr holds the note exactly once, as one line, and nothing claims the VM is still running."""
+        self.assertEqual(err.count(start_note(name)), 1, err)
+        self.assertEqual(len([line for line in err.splitlines() if 'NOT verified:' in line]), 1, err)
         self.assertNotIn('STILL RUNNING', err)
 
     def test_already_running_and_not_verified_is_noted_never_stopped(self):
         """The verify code is returned as it is; 1 and 2 add the note on stderr, 0 adds nothing."""
-        self.make_instance()
-        for code in (0, 1, 2):
-            with self.subTest(code=code):
-                err = io.StringIO()
-                with mock.patch.object(cli, 'running', return_value={'pid': 1}), \
+        for name in ('lab', 'selftest-unit'):
+            self.make_instance(name)
+            for code in (0, 1, 2):
+                with self.subTest(name=name, code=code), mock.patch.object(cli, 'running', return_value={'pid': 1}), \
                         mock.patch.object(cli.verify_mod, 'verify', return_value=(code, [])), \
-                        mock.patch.object(cli, 'stop') as stop, contextlib.redirect_stderr(err):
-                    self.assertEqual(quiet(cli.cmd_start, 'lab')[0], code)
-                stop.assert_not_called()
-                if code == 0:
-                    self.assertEqual(err.getvalue(), '')
-                else:
-                    self.assertEqual(len(err.getvalue().splitlines()), 1, err.getvalue())
-                    self.assert_one_note(err.getvalue())
+                        mock.patch.object(cli, 'stop') as stop:
+                    with captured_stderr() as err:
+                        self.assertEqual(quiet(cli.cmd_start, name)[0], code)
+                    stop.assert_not_called()
+                    self.assertEqual(err.getvalue(), start_note(name) if code else '')
 
     def test_vm_gone_by_the_time_verify_looks_is_not_called_running(self):
         """start sees a recorded VM, which is gone when the real verify looks: every check is NOT RUN, and
         the note says only that the VM may still be running."""
         self.make_instance()
-        out, err = io.StringIO(), io.StringIO()
+        out = io.StringIO()
         with mock.patch.object(cli, 'running', return_value={'pid': 1}), \
                 mock.patch.object(verify, 'running', return_value=None), \
-                mock.patch.object(cli, 'stop') as stop, redirect_stdout(out), contextlib.redirect_stderr(err):
+                mock.patch.object(cli, 'stop') as stop, redirect_stdout(out), captured_stderr() as err:
             code = cli.cmd_start('lab')
         self.assertEqual(code, 2)
         stop.assert_not_called()
         checks = [line for line in out.getvalue().splitlines() if line.startswith('NOT RUN ')]
         self.assertEqual(len(checks), len(verify.HOST + verify.GUEST_IDS))
-        self.assertTrue(all(line.endswith('no recorded VM is running (see: make status)') for line in checks), out)
-        self.assertEqual(len(err.getvalue().splitlines()), 1, err.getvalue())
-        self.assert_one_note(err.getvalue())
+        self.assertTrue(all(line.endswith('no recorded VM is running (see: make status NAME=lab)') for line in checks),
+                        out.getvalue())
+        self.assertEqual(err.getvalue(), start_note('lab'))
         self.assertNotIn('STILL RUNNING', out.getvalue())
 
     def test_verify_error_on_a_found_vm_is_noted_and_propagates(self):
@@ -122,40 +132,39 @@ class StartTests(LabTestCase):
                                (cli.Terminated(15), 143)):
             with self.subTest(exc=repr(exc)), mock.patch.object(cli, 'running', return_value={'pid': 1}), \
                     mock.patch.object(verify, 'running', side_effect=exc), mock.patch.object(cli, 'stop') as stop:
-                err = io.StringIO()
-                with contextlib.redirect_stderr(err), self.assertRaises(type(exc)) as raised:
+                with captured_stderr() as err, self.assertRaises(type(exc)) as raised:
                     quiet(cli.cmd_start, 'lab')
                 self.assertIs(raised.exception, exc)
-                self.assert_one_note(err.getvalue())
-                err = io.StringIO()
-                with contextlib.redirect_stderr(err), redirect_stdout(io.StringIO()):
+                self.assertEqual(err.getvalue(), start_note('lab'))
+                with captured_stderr() as err, redirect_stdout(io.StringIO()):
                     self.assertEqual(cli.main(['start', 'lab']), exit_code)
                 self.assert_one_note(err.getvalue())
-                if exit_code == 1:
-                    self.assertIn(f'lab: error: {exc}', err.getvalue())
-                    self.assertLess(err.getvalue().index('lab: NOT verified'), err.getvalue().index('lab: error:'))
+                if exit_code == 1:              # the note, then main()'s report of the original error
+                    self.assertEqual(err.getvalue(), start_note('lab') + f'lab: error: {exc}\n')
                 stop.assert_not_called()
 
-    def test_a_note_that_cannot_be_written_changes_nothing(self):
-        """stderr gone: the note is dropped, the verify code still returned. stdout gone: the note still
-        reaches stderr."""
-        class FlushFails(io.StringIO):              # stdout whose reader has gone (a closed pipe)
+    def test_failing_stdout_does_not_cost_the_note(self):
+        """stdout's reader gone: when start's own first line cannot be written, the error still propagates
+        and the note is still attempted; a failing flush of verify's lines does not hold the note back."""
+        class FlushFails(io.StringIO):              # buffered stdout whose reader has gone (a closed pipe)
             def flush(self):
                 raise BrokenPipeError(32, 'Broken pipe')
         self.make_instance()
         for code in (1, 2):
             with self.subTest(code=code), mock.patch.object(cli, 'running', return_value={'pid': 1}), \
-                    mock.patch.object(cli.verify_mod, 'verify', return_value=(code, [])), \
+                    mock.patch.object(cli.verify_mod, 'verify', return_value=(code, [])) as v, \
                     mock.patch.object(cli, 'stop') as stop:
-                err = BrokenStdout()                    # used as stderr: every write raises BrokenPipeError
-                err.broken = True
-                with contextlib.redirect_stderr(err):
-                    self.assertEqual(quiet(cli.cmd_start, 'lab')[0], code)
-                err = io.StringIO()
-                with redirect_stdout(FlushFails()), contextlib.redirect_stderr(err):
+                with redirect_stdout(FlushFails()), captured_stderr() as err:
                     self.assertEqual(cli.cmd_start('lab'), code)
-                self.assert_one_note(err.getvalue())
+                self.assertEqual(err.getvalue(), start_note('lab'))
+                out = BrokenStdout()                    # unbuffered stdout: the first print itself fails
+                out.broken = True
+                with redirect_stdout(out), captured_stderr() as err, self.assertRaises(BrokenPipeError):
+                    cli.cmd_start('lab')
+                self.assertEqual(err.getvalue(), start_note('lab'))
+                self.assertEqual(v.call_count, 1)        # the second start never reached verify
                 stop.assert_not_called()
+
 
     def test_termination_during_start_stops_the_vm(self):              # item 2
         d = self.make_instance()
@@ -202,20 +211,22 @@ class StartTests(LabTestCase):
     def test_status_of_a_running_vm_attests_nothing(self):
         """A start killed after recording the VM leaves output identical to a verified VM's: status
         must say that "running" attests nothing, and must not claim any verification."""
-        d = self.make_instance()
-        (d / 'disk.raw').write_bytes(b'')
-        rec = {'pid': 4242, 'pty': '/dev/ttys001', 'argv': vm.render_argv('lab', CFG, self.lock)}
-        with mock.patch.object(cli, 'load_config', return_value=CFG), \
-                mock.patch.object(cli, 'running', return_value=rec):
-            code, out = quiet(cli.cmd_status, 'lab')
-        self.assertEqual(code, 0)
-        self.assertEqual(out.splitlines()[0], 'lab: running, pid 4242, console /dev/ttys001')
-        notes = [line for line in out.splitlines() if 'isolation: NOT ATTESTED' in line]
-        self.assertEqual(len(notes), 1, out)
-        for part in ('"running" only means a recorded vfkit process exists',
-                     'status neither checks isolation nor remembers a past check', '(run: make verify NAME=lab)'):
-            self.assertIn(part, notes[0])
-        self.assertNotRegex(out, POSITIVE_CLAIM)
+        for name in ('lab', 'selftest-unit'):
+            d = self.make_instance(name)
+            (d / 'disk.raw').write_bytes(b'')
+            rec = {'pid': 4242, 'pty': '/dev/ttys001', 'argv': vm.render_argv(name, CFG, self.lock)}
+            with self.subTest(name=name), mock.patch.object(cli, 'load_config', return_value=CFG), \
+                    mock.patch.object(cli, 'running', return_value=rec):
+                code, out = quiet(cli.cmd_status, name)
+                self.assertEqual(code, 0)
+                self.assertEqual(out.splitlines()[0], f'{name}: running, pid 4242, console /dev/ttys001')
+                notes = [line for line in out.splitlines() if 'isolation: NOT ATTESTED' in line]
+                self.assertEqual(len(notes), 1, out)
+                for part in ('"running" only means a recorded vfkit process exists',
+                             'status neither checks isolation nor remembers a past check',
+                             f'(run: make verify NAME={name})'):
+                    self.assertIn(part, notes[0])
+                self.assertNotRegex(out, POSITIVE_CLAIM)
 
     def test_status_of_a_stopped_instance_has_no_attestation_line(self):
         d = self.make_instance()
@@ -228,6 +239,112 @@ class StartTests(LabTestCase):
         self.assertNotIn('isolation:', out)
         self.assertNotIn('make verify', out)
         self.assertNotRegex(out, POSITIVE_CLAIM)
+
+
+class NoteWriterTests(LabTestCase):
+    """The writer behind the start note, on real pipes: straight to stderr's descriptor, nothing left in a
+    Python buffer (which the interpreter would fail to flush at exit: status 120), never raising."""
+
+    def test_writes_through_and_never_raises(self):
+        r, w = os.pipe()
+        try:
+            with open(w, 'w') as stream, mock.patch.object(sys, 'stderr', stream):
+                cli.write_stderr_unbuffered('lab: one\n')
+                self.assertEqual(os.read(r, 100), b'lab: one\n')        # there without any flush
+                real, text = os.write, 'lab: short writes\n'
+                with mock.patch.object(cli.os, 'write', side_effect=lambda fd, b: real(fd, b[:4])) as short:
+                    cli.write_stderr_unbuffered(text)
+                self.assertEqual(os.read(r, 100), text.encode())         # a short write is continued
+                self.assertEqual(short.call_count, -(-len(text) // 4))
+                with mock.patch.object(cli.os, 'write', return_value=0) as stuck:
+                    cli.write_stderr_unbuffered('lab: nothing accepted\n')
+                stuck.assert_called_once()                               # gives up instead of spinning
+                os.close(r)
+                r = None
+                cli.write_stderr_unbuffered('lab: reader gone\n')        # EPIPE: dropped, not raised
+        finally:
+            if r is not None:
+                os.close(r)
+        # No descriptor to write to: stderr None (fd 2 was closed at startup, so fd 2 may now be some
+        # other file this process opened) or an in-memory stream. Dropped, not raised.
+        for stream in (None, io.StringIO()):
+            with self.subTest(stream=stream), mock.patch.object(sys, 'stderr', stream), \
+                    mock.patch.object(cli.os, 'write', side_effect=AssertionError('must not write')):
+                cli.write_stderr_unbuffered('lab: x\n')
+
+
+class StartExitCodeTests(LabTestCase):
+    """The exit status of a real `lab start` process (stubbed: no VM) on a VM it found, with stdout or stderr
+    a pipe whose reader has gone. The note must not change it. Measured before the note existed (3b13f57):
+    stderr gone 0/1/2; stdout gone 120 for every result (the interpreter's own failed flush of buffered
+    stdout at exit); stdout gone and unbuffered (-u) 1, from main()'s report of the failed first print."""
+
+    NAME = 'selftest-pipe'
+    DRIVER = '\n'.join((
+        'import sys',
+        'from pathlib import Path',
+        'from unittest import mock',
+        'root, lab, code = sys.argv[1], sys.argv[2], int(sys.argv[3])',
+        'sys.path.insert(0, root)',
+        'from labvm import cli, core',
+        'mock.patch.object(core, "LAB", Path(lab)).start()',
+        'def verify(name):',
+        '    for i in range(21):',
+        '        print(f"NOT RUN  CHECK-{i:<8} [host] synthetic evidence for this exit-code test")',
+        '    print(f"{name}: ISOLATION NOT VERIFIED")',
+        '    return code, []',
+        'mock.patch.object(cli.verify_mod, "verify", side_effect=verify).start()',
+        'mock.patch.object(cli, "running", return_value={"pid": 1}).start()',
+        'mock.patch.object(cli, "stop", side_effect=AssertionError("stop must not be called")).start()',
+        'sys.exit(cli.main(["start", sys.argv[4]]))'))
+
+    def setUp(self):
+        super().setUp()
+        self.make_instance(self.NAME)
+
+    def start(self, code, stdout_gone=False, stderr_gone=False, unbuffered=False):
+        """(exit status, stdout, stderr) of the driver; a stream whose reader is gone is not captured."""
+        fds, gone = {}, []
+        for stream, is_gone in (('stdout', stdout_gone), ('stderr', stderr_gone)):
+            if is_gone:
+                r, w = os.pipe()
+                os.close(r)
+                fds[stream] = w
+                gone.append(w)
+            else:
+                fds[stream] = subprocess.PIPE
+        try:
+            p = subprocess.run(['/usr/bin/python3', '-I'] + (['-u'] if unbuffered else []) +
+                               ['-c', self.DRIVER, ROOT, str(core.LAB), str(code), self.NAME],
+                               stdout=fds['stdout'], stderr=fds['stderr'], timeout=60)
+        finally:
+            for w in gone:
+                os.close(w)
+        return p.returncode, (p.stdout or b'').decode(), (p.stderr or b'').decode()
+
+    def test_stderr_gone(self):
+        for code in (0, 1, 2):
+            with self.subTest(code=code):
+                self.assertEqual(self.start(code, stderr_gone=True)[0], code)
+
+    def test_stdout_gone(self):
+        for code in (0, 1, 2):
+            with self.subTest(code=code):
+                status, _, err = self.start(code, stdout_gone=True)
+                self.assertEqual(status, 120)                  # as before the note existed
+                self.assertEqual(err.count(start_note(self.NAME)), 1 if code else 0, err)
+
+    def test_stdout_gone_unbuffered(self):
+        # start's first line fails, so verify is never reached: the note, then main()'s report (prefix `lab:`)
+        self.assertEqual(self.start(2, stdout_gone=True, unbuffered=True),
+                         (1, '', start_note(self.NAME) + 'lab: error: [Errno 32] Broken pipe\n'))
+
+    def test_streams_fine(self):
+        for code in (0, 1, 2):
+            with self.subTest(code=code):
+                status, out, err = self.start(code)
+                self.assertEqual((status, err), (code, start_note(self.NAME) if code else ''))
+                self.assertIn(f'{self.NAME}: ISOLATION NOT VERIFIED', out)
 
 
 class InterruptTests(LabTestCase):
@@ -290,35 +407,42 @@ class OrphanTests(LabTestCase):
                 self.assertIn(want, out)
 
     def test_status_of_an_unrecorded_vm_says_no_verification_applies(self):
-        d = self.make_instance()
-        (d / 'disk.raw').write_bytes(b'')
-        with mock.patch.object(cli, 'load_config', return_value=CFG):
+        for name in ('lab', 'selftest-unit'):
+            d = self.make_instance(name)
+            (d / 'disk.raw').write_bytes(b'')
             for procs, xpcs in (([{'pid': 4242}], []), ([], [4343])):
-                with self.subTest(procs=procs, xpcs=xpcs), mock.patch.object(cli, 'vm_procs', return_value=procs), \
+                with self.subTest(name=name, procs=procs, xpcs=xpcs), \
+                        mock.patch.object(cli, 'load_config', return_value=CFG), \
+                        mock.patch.object(cli, 'vm_procs', return_value=procs), \
                         mock.patch.object(cli, 'xpc_pids', return_value=xpcs):
-                    code, out = quiet(cli.cmd_status, 'lab')
+                    code, out = quiet(cli.cmd_status, name)
                     self.assertEqual(code, 1)
-                    self.assertTrue(out.startswith('lab: NOT STOPPED: '), out)
-                    self.assertIn('(run: make stop NAME=lab)', out.splitlines()[0])     # kept as it was
+                    self.assertTrue(out.startswith(f'{name}: NOT STOPPED: '), out)
+                    self.assertIn(f'(run: make stop NAME={name})', out.splitlines()[0])     # kept as it was
                     notes = [line for line in out.splitlines() if 'isolation: NOT ATTESTED' in line]
                     self.assertEqual(len(notes), 1, out)
                     self.assertIn('No verification applies to this VM', notes[0])
-                    self.assertIn('(run: make stop NAME=lab)', notes[0])
+                    self.assertIn(f'(run: make stop NAME={name})', notes[0])
                     self.assertNotIn('make verify', out)        # verify cannot see an unrecorded VM
                     self.assertNotRegex(out, POSITIVE_CLAIM)
 
     def test_verify_without_a_recorded_vm_does_not_say_none_is_running(self):
         """An unrecorded VM may well be running (start killed before vm.json): every check is NOT RUN,
-        and the evidence says what is actually known."""
-        self.make_instance()
-        (code, results), out = quiet(verify.verify, 'lab')
-        self.assertEqual(code, 2)
-        self.assertEqual(len(results), len(verify.HOST + verify.GUEST_IDS))
-        self.assertEqual({(r.status, r.evidence) for r in results},
-                         {('NOT RUN', 'no recorded VM is running (see: make status)')})
-        self.assertNotIn('VM not running', out)
-        self.assertIn('lab: ISOLATION NOT VERIFIED (0 FAIL, 21 NOT RUN)', out)
-        self.assertEqual(quiet(cli.cmd_verify, 'lab')[0], 2)
+        and the evidence says what is actually known, with a hint for this instance."""
+        for name in ('lab', 'selftest-unit'):
+            self.make_instance(name)
+            with self.subTest(name=name):
+                (code, results), out = quiet(verify.verify, name)
+                self.assertEqual(code, 2)
+                self.assertEqual(len(results), len(verify.HOST + verify.GUEST_IDS))
+                self.assertEqual({(r.status, r.evidence) for r in results},
+                                 {('NOT RUN', f'no recorded VM is running (see: make status NAME={name})')})
+                rows = [line for line in out.splitlines() if line.startswith('NOT RUN ')]
+                self.assertEqual(len(rows), len(results))
+                self.assertTrue(all(line.endswith(f'(see: make status NAME={name})') for line in rows), out)
+                self.assertNotIn('VM not running', out)
+                self.assertIn(f'{name}: ISOLATION NOT VERIFIED (0 FAIL, 21 NOT RUN)', out)
+                self.assertEqual(quiet(cli.cmd_verify, name)[0], 2)
 
     def test_stop_recovers_unrecorded_vfkit(self):                      # item 3
         self.make_instance()

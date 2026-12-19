@@ -81,7 +81,7 @@ A running VM is not evidence that it was verified. Verification is a result at o
 - Killed or crashed before the VM was recorded: `NOT STOPPED: unrecorded vfkit pid ...`, and `bin/lab status <name>` exits 1. `make start` refuses the instance, and `make verify` reports every check `NOT RUN` with `no recorded VM is running`.
 - The cleanup failed: `make start` reported an error. Status shows `running` or `NOT STOPPED`, depending on how far the cleanup got, or an error if the processes cannot be listed.
 
-To recover, run `make stop`, then `make start`. A fresh start stops the VM if verification fails. To check a recorded VM in place instead, run `make verify`. `make start` on a VM that is already running only verifies it and never stops it, even when that verification fails. It then prints a line starting `<name>: NOT verified:` on stderr, which says the VM may still be running; `make status` shows whether it is.
+To recover, run `make stop NAME=<name>`, then `make start NAME=<name>` (`NAME` defaults to `lab`). A fresh start stops the VM if verification fails. To check a recorded VM in place instead, run `make verify NAME=<name>`. `make start` on a VM that is already running only verifies it and never stops it, even when that verification fails. It then prints a line starting `<name>: NOT verified:` on stderr, which says the VM may still be running; `make status NAME=<name>` shows whether it is.
 
 ## Using the shell
 

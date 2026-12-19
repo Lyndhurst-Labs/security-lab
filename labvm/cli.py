@@ -27,19 +27,36 @@ def unrecorded(name):
     return None
 
 
+def write_stderr_unbuffered(text):
+    """Best effort: write straight to stderr's file descriptor, leaving nothing in a Python buffer. Text
+    left there would be flushed again when the interpreter exits, and a failure then (the reader has
+    gone) turns the exit status into 120. Without a descriptor (stderr None because fd 2 was closed at
+    startup, so fd 2 may now be another file of this process) nothing is written. Never raises OSError."""
+    try:
+        fd = sys.stderr.fileno()
+    except (AttributeError, OSError, ValueError):
+        return
+    data = text.encode('utf-8', 'replace')
+    try:
+        while data:
+            n = os.write(fd, data)
+            if n <= 0:              # nothing accepted: give up rather than spin
+                return
+            data = data[n:]         # a short write: send the rest
+    except OSError:
+        pass
+
+
 def note_not_verified(name):
     """Start found a VM, did not stop it, and could not verify it. Say only that: the VM may have gone
     meanwhile. A failed write is dropped, so the note cannot hide an error or change the exit code."""
     try:
-        sys.stdout.flush()          # verify's lines first
-    except OSError:
+        sys.stdout.flush()          # verify's lines first; if this fails they stay buffered, as they would have
+    except (AttributeError, OSError, ValueError):
         pass
-    try:
-        print(f'{name}: NOT verified: this command did not start the VM it found, so it did not stop it; the VM '
-              f'may still be running (see: make status NAME={name}; to stop it: make stop NAME={name})',
-              file=sys.stderr)
-    except OSError:
-        pass
+    write_stderr_unbuffered(f'{name}: NOT verified: this command did not start the VM it found, so it did not '
+                            f'stop it; the VM may still be running (see: make status NAME={name}; to stop it: '
+                            f'make stop NAME={name})\n')
 
 
 def op_lock(name):
@@ -79,9 +96,9 @@ def cmd_start(name, _extra=()):
     d = instance_dir(name, must_exist=True)
     with op_lock(name):
         if running(name):
-            print(f'{name}: already running (not started by this command); verifying it, leaving it up')
             code = None
             try:
+                print(f'{name}: already running (not started by this command); verifying it, leaving it up')
                 code, _ = verify_mod.verify(name)
             finally:                    # a non-zero code or any exception: this VM is not stopped here
                 if code != 0:
