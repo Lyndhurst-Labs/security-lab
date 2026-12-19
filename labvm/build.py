@@ -192,8 +192,11 @@ def boot_build(lock, img, files, mode, disk_gib):
 
 
 def ensure_baseline(cfg, lock_bytes):
-    """Baseline metadata, building the baseline first if needed. The caller holds build_lock()."""
-    lock = load_lock()
+    """Baseline metadata, building the baseline first if needed. The caller holds build_lock().
+
+    `lock_bytes` is the one snapshot of image.lock.json this works from: the recorded inputs digest is
+    computed from it and the build fetches exactly what it pins. The file is not read again."""
+    lock = load_lock(data=lock_bytes)
     if not lock['debs']:
         raise LabError('image.lock.json has no package closure (run: bin/lab lock-packages)')
     try:

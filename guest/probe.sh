@@ -70,16 +70,57 @@ vports() {
         echo "$(base "$p") $(cat "$p/name" 2>/dev/null)"
     done
 }
-envhits() {
-    for e in /proc/[0-9]*/environ; do
-        [ -r "$e" ] || continue
-        p=${e#/proc/}
-        tr '\0' '\n' < "$e" 2>/dev/null \
-            | grep -E '^(SSH_AUTH_SOCK|SSH_AGENT_PID|SSH_CONNECTION|AWS_[A-Z_]+|GITHUB_TOKEN|GH_TOKEN|GIT_ASKPASS|DOCKER_HOST|LAB_CANARY[A-Z0-9_]*)=' \
-            | cut -d= -f1 | sed "s|^|${p%/environ} |"
-    done
+CRED_VARS='^(SSH_AUTH_SOCK|SSH_AGENT_PID|SSH_CONNECTION|AWS_[A-Z_]+|GITHUB_TOKEN|GH_TOKEN|GIT_ASKPASS|DOCKER_HOST|LAB_CANARY[A-Z0-9_]*)='
+# no_environment STATFILE: true if /proc/<pid>/stat shows a process that has no
+# environment to read: a kernel thread (PF_KTHREAD, 0x200000 in the flags
+# field), one that is exiting (PF_EXITING, 0x4) or a zombie. The kernel refuses
+# to open the environ file of such a process although the file exists. The
+# fields are taken after the last ") ", so a process name cannot forge them.
+no_environment() {
+    st=$(cat "$1" 2>/dev/null) || return 1
+    read -r state _ _ _ _ _ flags _ <<EOF
+${st##*) }
+EOF
+    case $flags in '' | *[!0-9]*) return 1 ;; esac
+    [ "$state" = Z ] || [ $((flags & 2097156)) -ne 0 ]
 }
 
+# creds ROOT: search every process environment under ROOT (/proc) in one pass.
+# "F envhit <pid> <VAR>" per credential-like variable, as soon as it is seen;
+# "F envscan <n>" for the environments actually read; "F envhit_n <hits>" only
+# if every environment that exists could be read and searched. Kernel threads,
+# zombies and processes that exit during the scan have none and are skipped.
+# Any other environment that cannot be read, or a failing tr, grep or cut, is a
+# failure: the count is then withheld, so the host reports NOT RUN, or FAIL if
+# a hit was seen anyway.
+creds() {
+    scanned=0
+    hits=0
+    complete=1
+    for e in "$1"/[0-9]*/environ; do
+        p=${e%/environ}
+        p=${p##*/}
+        if vars=$( { tr '\0' '\n' < "$e"; } 2>/dev/null ); then
+            scanned=$((scanned + 1))
+            # grep exits 0 on a hit and 1 on none; anything else is a failure.
+            # -a: values with odd bytes must not turn the answer into "Binary file matches".
+            found=$(printf '%s\n' "$vars" | LC_ALL=C grep -a -E "$CRED_VARS") || [ $? -eq 1 ] || complete=0
+            names=$(printf '%s\n' "$found" | cut -d= -f1) || complete=0
+            for v in $names; do
+                hits=$((hits + 1))
+                f envhit "$p" "$v"
+            done
+        elif no_environment "${e%/environ}/stat"; then
+            :                       # nothing to read
+        elif [ -e "$e" ]; then
+            complete=0              # still there, and it should have been readable
+        fi
+    done
+    [ "$complete" -eq 1 ] && f envhit_n "$hits"
+    f envscan "$scanned"
+}
+
+# ---- report: everything above only defines functions (the unit tests run them)
 list virtio virtio
 list pci pci
 list netdev netdev
@@ -89,12 +130,7 @@ list routeget routeget
 list mount mounts
 list block block
 list vport vports
-list envhit envhits
-n=0
-for e in /proc/[0-9]*/environ; do
-    [ -r "$e" ] && n=$((n + 1))
-done
-f envscan "$n"
+creds /proc
 f cpus_online "$(cat /sys/devices/system/cpu/online)"
 f memtotal_kb "$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)"
 f dockerd "$(systemctl is-active docker 2>&1)"

@@ -102,9 +102,11 @@ def _need(cond, what):
         raise LabError(f'image.lock.json: invalid {what}')
 
 
-def load_lock(path=None):
+def load_lock(path=None, data=None):
+    """The validated lock file. `data` (its bytes, already read) is parsed instead of reading the file,
+    so a caller can hash and parse one and the same snapshot."""
     try:
-        lock = json.loads(Path(path or LOCKFILE).read_text())
+        lock = json.loads(Path(path or LOCKFILE).read_bytes() if data is None else data)
     except (OSError, ValueError) as e:
         raise LabError(f'image.lock.json: {e}')
     _need(isinstance(lock, dict), 'document')

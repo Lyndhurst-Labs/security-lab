@@ -37,10 +37,11 @@ def reset_incomplete(d):
 
 
 def cmd_create(name):
-    cfg, lock_bytes = load_config(), LOCKFILE.read_bytes()
     d = instance_dir(name)
     t0 = time.time()
     with build.build_lock():        # one build at a time, and the baseline stays put while it is cloned
+        # Read only now: a pin update may have rewritten the lock file while this command waited.
+        cfg, lock_bytes = load_config(), LOCKFILE.read_bytes()
         meta = build.ensure_baseline(cfg, lock_bytes)
         if d.exists():
             print(f'{name}: already exists (unchanged); use `make reset` for a fresh disk')

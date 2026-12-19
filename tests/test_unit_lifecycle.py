@@ -1,11 +1,15 @@
 """Unit regression tests for lifecycle, interruption and verification edge cases (no VM)."""
+import contextlib
 import io
+import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
 import time
+import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -216,7 +220,7 @@ class BuildTests(LabTestCase):
                 mock.patch.object(build, 'check_baseline', side_effect=fake_check), redirect_stdout(io.StringIO()):
             def create():           # what cmd_create does: the build lock around ensure_baseline
                 with build.build_lock():
-                    build.ensure_baseline(CFG, b'x')
+                    build.ensure_baseline(CFG, core.LOCKFILE.read_bytes())   # it parses these bytes
             threads = [threading.Thread(target=create) for _ in range(3)]
             for t in threads:
                 t.start()
@@ -764,6 +768,118 @@ class GuestFactTests(LabTestCase):
         self.assertEqual({k for k in keys if k in verify.LISTS}, set(verify.LISTS))
 
 
+class CredentialScanTests(LabTestCase):
+    """The probe's credential scan, run by real shells against a synthetic /proc: a scan that could not
+    read or search every environment withholds its count (NOT RUN), and a hit it did see still FAILs."""
+
+    SHELLS = [sh for sh in ('/bin/sh', '/bin/dash') if os.access(sh, os.X_OK)]
+
+    def setUp(self):
+        super().setUp()
+        parts = (core.GUEST / 'probe.sh').read_text().split('\n# ---- report', 1)
+        self.assertEqual(len(parts), 2, 'probe.sh lost its "# ---- report" line')
+        self.script = self.tmp / 'creds.sh'
+        self.script.write_text(parts[0] + '\ncreds "$2"\n')       # the functions only, then the scan
+        self.proc = self.tmp / 'proc'
+        self.first = self.environ(101, PATH='/usr/bin', HOME='/root')
+        self.environ(102, PATH='/usr/bin', NOT_AWS_KEY='x')
+
+    def environ(self, pid, stat='(unit test) S 1 {pid} {pid} 0 -1 4194304 0 0 0 0', **env):
+        """A synthetic /proc/<pid> with an environ file and, unless stat is None, a stat file."""
+        d = self.proc / str(pid)
+        d.mkdir(parents=True)
+        (d / 'environ').write_bytes(b''.join(f'{k}={v}\0'.encode() for k, v in env.items()))
+        if stat is not None:
+            (d / 'stat').write_text(f'{pid} {stat}\n'.format(pid=pid))
+        return d / 'environ'
+
+    def failing(self, tool, code):
+        d = self.tmp / f'failing-{tool}'
+        d.mkdir(exist_ok=True)
+        (d / tool).write_text(f'#!/bin/sh\nexit {code}\n')
+        os.chmod(d / tool, 0o755)
+        return f'{d}:/usr/bin:/bin'
+
+    def scan(self, sh, path='/usr/bin:/bin'):
+        """(what the scan printed, the status of every guest check with that in place of the good facts)."""
+        r = subprocess.run([sh, str(self.script), 'nonce', str(self.proc)], capture_output=True, text=True,
+                           env={'PATH': path})
+        rest = {k: v for k, v in GOOD_FACTS.items() if k not in ('envhit', 'envhit_n', 'envscan')}
+        results = verify.guest_checks(verify.parse_facts(probe_text(rest, r.stdout)), CFG, 'n0nce')
+        return r.stdout, {x.id: x.status for x in results}
+
+    def each_shell(self):
+        self.assertTrue(self.SHELLS)
+        for sh in self.SHELLS:
+            with self.subTest(shell=sh):
+                yield sh
+
+    def test_clean_scan_passes_and_an_exited_process_is_not_a_failure(self):
+        (self.proc / '103').mkdir()
+        os.symlink('/nonexistent/gone', self.proc / '103' / 'environ')      # exited between listing and reading
+        for sh in self.each_shell():
+            out, st = self.scan(sh)
+            self.assertEqual(out, 'F envhit_n 0\nF envscan 2\n')
+            self.assertEqual(set(st.values()), {'PASS'})
+
+    def test_canary_is_reported_and_fails(self):
+        self.environ(103, PATH='/usr/bin', LAB_CANARY_UNIT='1', AWS_SESSION_TOKEN='synthetic')
+        for sh in self.each_shell():
+            out, st = self.scan(sh)
+            self.assertEqual(out, 'F envhit 103 LAB_CANARY_UNIT\nF envhit 103 AWS_SESSION_TOKEN\n'
+                                  'F envhit_n 2\nF envscan 3\n')
+            self.assertEqual(st['G-CREDS'], 'FAIL')
+
+    @unittest.skipIf(os.geteuid() == 0, 'root can read everything')
+    def test_unreadable_environment_is_not_run_and_a_hit_still_fails(self):
+        os.chmod(self.first, 0)
+        for sh in self.each_shell():
+            out, st = self.scan(sh)
+            self.assertEqual(out, 'F envscan 1\n')                  # one read, and no completion count
+            self.assertEqual(st['G-CREDS'], 'NOT RUN')
+        self.environ(103, LAB_CANARY_UNIT='1')
+        for sh in self.each_shell():
+            out, st = self.scan(sh)
+            self.assertEqual(out, 'F envhit 103 LAB_CANARY_UNIT\nF envscan 2\n')
+            self.assertEqual(st['G-CREDS'], 'FAIL')
+
+    @unittest.skipIf(os.geteuid() == 0, 'root can read everything')
+    def test_only_kernel_threads_zombies_and_exiting_processes_may_be_unreadable(self):
+        # The guest kernel refuses to open the environ of these although the file exists.
+        none = {'kernel thread': '(kthreadd) S 0 0 0 0 -1 2129984 0 0 0 0', 'zombie': '(sh) Z 1 7 7 0 -1 4194304 0 0',
+                'exiting': '(sh) R 1 7 7 0 -1 4194308 0 0'}
+        for i, stat in enumerate(none.values()):
+            os.chmod(self.environ(200 + i, stat=stat), 0)
+        for sh in self.each_shell():
+            out, st = self.scan(sh)
+            self.assertEqual(out, 'F envhit_n 0\nF envscan 2\n')   # skipped, not counted, still complete
+            self.assertEqual(st['G-CREDS'], 'PASS')
+        # anything else that cannot be read makes the scan incomplete, whatever its name claims
+        others = {'ordinary process': '(sh) S 1 7 7 0 -1 4194304 0 0', 'no stat file': None,
+                  'flags not a number': '(sh) S 1 7 7 0 -1 many 0 0', 'truncated stat': '(sh) S 1',
+                  'name posing as a kernel thread': '(x) Z 0 0 0 0 0 2097152) S 1 7 7 0 -1 4194304 0 0'}
+        for i, (label, stat) in enumerate(others.items()):
+            e = self.environ(300 + i, stat=stat)
+            os.chmod(e, 0)
+            for sh in self.each_shell():
+                with self.subTest(case=label):
+                    out, st = self.scan(sh)
+                    self.assertEqual(out, 'F envscan 2\n')
+                    self.assertEqual(st['G-CREDS'], 'NOT RUN')
+            os.chmod(e.parent, 0o700)
+            shutil.rmtree(e.parent)
+
+    def test_failing_tr_grep_or_cut_is_not_run(self):
+        self.environ(103, LAB_CANARY_UNIT='1')                      # there to be found, if the tools worked
+        for tool, code, printed in (('tr', 1, 'F envscan 0\n'), ('grep', 2, 'F envscan 3\n'),
+                                    ('cut', 1, 'F envscan 3\n')):
+            for sh in self.each_shell():
+                with self.subTest(tool=tool):
+                    out, st = self.scan(sh, self.failing(tool, code))
+                    self.assertEqual(out, printed)
+                    self.assertEqual(st['G-CREDS'], 'NOT RUN')
+
+
 class BuildLockTests(LabTestCase):
     """Finding 5: everything that changes or clones shared build state holds .lab/baseline.lock."""
 
@@ -807,3 +923,33 @@ class BuildLockTests(LabTestCase):
             quiet(cli.cmd_create, 'lab')
             quiet(cli.cmd_reset, 'lab')
         self.assertEqual(held, [True] * 4)
+
+    def test_create_builds_from_the_pins_as_they_are_once_it_holds_the_lock(self):
+        """`make lock-packages` finishes while `make create` waits for the lock: create must hash and
+        build from the new pins, one snapshot for both, not from bytes it read before waiting."""
+        b = core.state_dir('baseline')
+        for f in ('disk.raw', 'efi.vars'):
+            (b / f).write_bytes(b'x')
+        old, new = json.loads(core.LOCKFILE.read_text()), json.loads(core.LOCKFILE.read_text())
+        new['vfkit']['version'] = 'v9.9.9'
+        lockfile = self.tmp / 'image.lock.json'
+        lockfile.write_text(json.dumps(old))
+        real_lock, seen = build.build_lock, {}
+
+        @contextlib.contextmanager
+        def lock_released_by_a_pin_update():
+            lockfile.write_text(json.dumps(new))        # the other command's last act before releasing
+            with real_lock():
+                yield
+
+        def build_baseline(cfg, lock_bytes, lock):
+            seen.update(bytes=lock_bytes, lock=lock)
+            return {'disk.raw': 'new' * 8}
+        with mock.patch.object(core, 'LOCKFILE', lockfile), mock.patch.object(cli, 'LOCKFILE', lockfile), \
+                mock.patch.object(cli, 'load_config', return_value=CFG), \
+                mock.patch.object(build, 'build_lock', lock_released_by_a_pin_update), \
+                mock.patch.object(build, 'check_baseline', side_effect=core.LabError('built from different inputs')), \
+                mock.patch.object(build, 'build_baseline', side_effect=build_baseline):
+            quiet(cli.cmd_create, 'lab')
+        self.assertEqual(json.loads(seen['bytes']), new)        # the digest recorded for the baseline
+        self.assertEqual(seen['lock'], new)                     # and what is fetched and built
