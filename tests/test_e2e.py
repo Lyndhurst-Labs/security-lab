@@ -62,7 +62,8 @@ class E2E(unittest.TestCase):
         warnings.simplefilter('ignore', ResourceWarning)   # detached vfkit Popen objects
         real = core.load_config()
         cls.cfg = dict(TEST_CFG, disk_gib=real['disk_gib'])   # the baseline is built for this disk size
-        build.ensure_baseline(real, core.LOCKFILE.read_bytes())
+        with build.build_lock():
+            build.ensure_baseline(real, core.LOCKFILE.read_bytes())
         cls.cfg_dir = core.state_dir('selftest-config')
         cls.cfg_path = cls.cfg_dir / 'lab.json'
         cls.cfg_path.write_text(json.dumps(cls.cfg))
@@ -210,11 +211,12 @@ class E2E(unittest.TestCase):
         self.assertIsNone(vm.running(name))
 
     # ------------------------------------------------------------------------------
-    def cli_proc(self, *args):
+    def cli_proc(self, *args, stdout=None):
         log = open(core.state_dir() / f'selftest-cli-{secrets.token_hex(3)}.log', 'w+')
         self.addCleanup(lambda: (log.close(), os.unlink(log.name)))
-        return subprocess.Popen(['/usr/bin/python3', '-I', 'bin/lab', *args], cwd=str(core.ROOT), stdout=log,
-                                stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL), log
+        return subprocess.Popen(['/usr/bin/python3', '-I', 'bin/lab', *args], cwd=str(core.ROOT),
+                                stdout=log if stdout is None else stdout, stderr=log if stdout is not None else
+                                subprocess.STDOUT, stdin=subprocess.DEVNULL), log
 
     def wait_for(self, cond, timeout=30):
         end = time.time() + timeout
@@ -232,8 +234,8 @@ class E2E(unittest.TestCase):
 
     def test_interrupts_orphans_and_pin_bump(self):
         name = self.instance('intr')
-        # SIGTERM / SIGHUP to the CLI (e.g. terminal closed) while start waits for the guest
-        for sig in (signal.SIGTERM, signal.SIGHUP):
+        # SIGINT / SIGTERM / SIGHUP to the CLI (Ctrl-C, kill, terminal closed) while start waits for the guest
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             with self.subTest(signal=sig):
                 proc, log = self.cli_proc('start', name)
                 self.wait_for(lambda: vm.vm_procs(name))
@@ -241,6 +243,18 @@ class E2E(unittest.TestCase):
                 proc.send_signal(sig)
                 self.assertEqual(proc.wait(60), 128 + sig)
                 self.assert_nothing_holds(name)
+        # stdout is a pipe whose reader has gone (`make start | head -1` after head exits): the first
+        # flush after the launch fails, and the VM must still be stopped
+        r, w = os.pipe()
+        os.close(r)
+        try:
+            proc, log = self.cli_proc('start', name, stdout=w)
+        finally:
+            os.close(w)
+        self.assertNotEqual(proc.wait(120), 0)
+        log.seek(0)
+        print('start with a closed stdout:', core.safe_text(log.read(), 600))
+        self.assert_nothing_holds(name)
         # the same during the restart inside `reset`
         self.assertEqual(quiet(cli.cmd_start, name)[0], 0)
         old = vm.running(name)['pid']

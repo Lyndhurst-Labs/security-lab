@@ -39,9 +39,12 @@ Provisioning is never done by weakening isolation. If a package is missing, the 
 ## What verification proves
 
 - Host checks examine the running vfkit process: its executable, its argument list, its open files and sockets, and its environment. They prove what was requested from vfkit and that the process holds no network or unexpected file resources.
+- `H-FILES` and `H-SOCKETS` pass only on a complete listing of vfkit and the VM XPC process: lsof exited 0 with nothing on stderr, and entries that are always open are present (vfkit's executable, working directory and log; the XPC process's executable and the instance disk). Anything less is `NOT RUN`, unless the rows it did list already show a violation, which is `FAIL`.
+- Finding processes is held to the same standard. If `ps` fails, or `lsof` cannot show which processes hold the disk (the lab holds the disk open itself while asking, and requires its own pid in the answer), or a lab vfkit's command line cannot be read, `start`, `stop`, `status` and `verify` report an error. They never conclude that nothing is running.
 - They do not prove how Virtualization.framework maps arguments to devices internally. That trust sits in vfkit and Apple's framework.
 - Guest checks (`G-*`) come from the guest. Guest root can make them say anything. A guest check can fail, which is useful, but a guest PASS is corroboration only.
-- A check that cannot observe is `NOT RUN`, which fails verification (exit 2). `make start` stops the VM unless all 21 checks PASS.
+- Guest observations are checked for form, not trusted for content. Each list the probe reports ends with a count printed after its scan finished. A guest check is `FAIL` if well-formed data shows a violation; otherwise it is `NOT RUN` if anything it needs is missing, malformed, duplicated where one value is expected, or a list whose row count does not match; `PASS` needs complete, clean data.
+- A check that cannot observe is `NOT RUN`, which fails verification (exit 2). `make start` stops the VM unless all 21 checks PASS. It also stops it on every other way out before verification has succeeded: an error, a failed write to its output, or SIGINT, SIGTERM or SIGHUP. From the first signal on, further signals are ignored so the cleanup can finish.
 - Positive controls: `make test-e2e` boots deliberately broken VMs (a NIC on a dead-end unix socket, a virtio-fs share, a vsock device, an extra disk) through a test-only hook that the CLI, environment and `lab.json` cannot reach. It requires verify to fail on both host and guest checks for each. It also plants a canary variable in the guest and requires `G-CREDS` to fail. A check that has never been seen to fail is not trusted.
 
 ## Residual risks
@@ -50,6 +53,7 @@ Provisioning is never done by weakening isolation. If a package is missing, the 
 - vfkit is trusted to map its arguments to devices faithfully. Verify sees its argv, open files and sockets, not Apple's internal configuration.
 - CPU side channels between guest and host are not addressed.
 - Guest-side checks can be forged by guest root.
+- SIGKILL of the `lab` command (or a crash of Python itself) cannot be handled. A VM it started can then be left running unverified. `make status` and `make start` detect such a VM and `make stop` recovers it.
 - The guest can fill its disk limit on the host and use its CPU quota. Limits bound the damage; they do not prevent it.
 - The guest packages are frozen and will age. Pins need updating (README, "Updating pins").
 - A compromise of Docker's signing key or release process would reach the guest at the next pin update.
@@ -62,7 +66,7 @@ Provisioning is never done by weakening isolation. If a package is missing, the 
 
 - Never mount or open a guest disk image on the host.
 - Do not paste secrets into the console. The guest is hostile.
-- Run `make reset` between evaluations.
+- Run `make reset` between evaluations. A reset that did not finish leaves the instance marked: `make start` refuses it and `make status` shows `INCOMPLETE RESET` until a reset completes.
 - Treat anything copied out of the VM as hostile.
 - Keep macOS updated.
 

@@ -13,10 +13,17 @@ from urllib.parse import unquote
 
 from .core import (DOCKER, GUEST, LOCKFILE, LabError, file_hash, flocked, instance_dir, load_lock, no_symlink,
                    read_json, run, safe_text, sparse_digest, state_dir, write_json)
-from .vm import check_vfkit, spawn, vfkit_path, wait_exit
+from .vm import check_vfkit, run_to_exit, vfkit_path
 
 BUILD_TIMEOUT = 1800
 BUILD_FILES = ('user-data', 'provision.sh')
+
+
+def build_lock(wait=True):
+    """The one lock for commands that change .lab/baseline, baseline.work or downloads, or clone from
+    the baseline. Each command takes it once, in cli.py: flock taken again in the same process on a
+    second descriptor would wait for itself."""
+    return flocked(state_dir() / 'baseline.lock', wait=wait)
 
 
 def fetch(url, dest, digest, algo='sha256'):
@@ -175,7 +182,7 @@ def boot_build(lock, img, files, mode, disk_gib):
             '--device', f'virtio-serial,logFilePath={work / "console.log"}', '--device', 'virtio-rng']
     print(f'  booting build VM ({mode}, no network device); console log: {work / "console.log"}', flush=True)
     t0 = time.time()
-    rc = wait_exit(spawn(argv, work, work / 'vfkit.log'), BUILD_TIMEOUT)
+    rc = run_to_exit(argv, work, work / 'vfkit.log', BUILD_TIMEOUT)
     console = (work / 'console.log').read_text(errors='replace')
     ok = f'LAB-{mode.upper()}-OK {nonce}' in console
     print(f'  build VM exited rc={rc} after {time.time() - t0:.0f}s, success marker: {"yes" if ok else "no"}')
@@ -185,15 +192,15 @@ def boot_build(lock, img, files, mode, disk_gib):
 
 
 def ensure_baseline(cfg, lock_bytes):
+    """Baseline metadata, building the baseline first if needed. The caller holds build_lock()."""
     lock = load_lock()
     if not lock['debs']:
         raise LabError('image.lock.json has no package closure (run: bin/lab lock-packages)')
-    with flocked(state_dir() / 'baseline.lock', wait=True):     # one build at a time
-        try:
-            return check_baseline(cfg, lock_bytes)
-        except LabError as e:
-            print(f'baseline: rebuilding ({e})')
-        return build_baseline(cfg, lock_bytes, lock)
+    try:
+        return check_baseline(cfg, lock_bytes)
+    except LabError as e:
+        print(f'baseline: rebuilding ({e})')
+    return build_baseline(cfg, lock_bytes, lock)
 
 
 def build_baseline(cfg, lock_bytes, lock):
@@ -270,7 +277,8 @@ def pin_debs(console, files, lock):
 
 
 def lock_packages():
-    """Maintainer step: resolve the .deb closure in a network-less VM and pin it.
+    """Maintainer step: resolve the .deb closure in a network-less VM and pin it. The caller holds
+    build_lock().
 
     Docker's InRelease and Packages are fetched live (unpinned). apt in the resolve VM checks them
     against Docker's pinned key; the .deb hashes are then taken from that same Packages file."""

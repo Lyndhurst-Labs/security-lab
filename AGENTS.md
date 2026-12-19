@@ -6,7 +6,7 @@ This repository exists to evaluate potentially malicious software. These rules p
 
 - Never add a network device, share, vsock, port forward, or any other device or option to make something work. This includes provisioning and debugging. If something cannot be done without weakening isolation, report that instead.
 - The test-only `_extra` hook (`vm.launch`, `cli.cmd_start`) must stay unreachable from the CLI, environment variables and `lab.json`.
-- A check that fails to observe is `NOT RUN`, never `PASS`. Do not weaken, skip or delete a check to get a green run.
+- A check that fails to observe, or cannot show that its observation is complete, is `NOT RUN`, never `PASS`. A failed tool run is never "nothing found". Do not weaken, skip or delete a check to get a green run.
 - Every new isolation check needs a positive control: a test that boots or builds a deliberately violating setup and requires the check to FAIL.
 - A new device type (for example, a read-only import disk) needs its own entry in the allowlist (`argv_problems`, `G-*` checks), host and guest checks, and positive controls, in the same change.
 

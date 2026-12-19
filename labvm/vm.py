@@ -8,10 +8,11 @@ import time
 from pathlib import Path
 
 from .core import (LAUNCH_ENV, XPC_EXE, LabError, exe_path, file_hash, identity, instance_dir, load_lock,
-                   no_symlink, read_json, run, state_dir, uninterruptible, user_pids, write_json)
+                   no_symlink, read_json, run, signals_held, state_dir, uninterruptible, user_pids, write_json)
 
 PTY_RE = re.compile(r'pty path: (/dev/ttys[0-9]{3,4})\b')
 VFKIT_NAME = re.compile(r'vfkit-v[0-9][0-9.]*')
+CHILDREN = set()    # vfkit processes this process spawned and has not yet reaped or handed off
 
 
 def vfkit_path(lock=None):
@@ -68,22 +69,38 @@ def parse_argv(argv):
 
 
 def spawn(argv, cwd, log):
-    """Start vfkit detached, with an explicit minimal environment and no inherited fds."""
+    """Start vfkit detached, with an explicit minimal environment and no inherited fds.
+
+    A signal that arrives while the child is forked and executed is raised only once Popen has
+    returned and the child is in CHILDREN: by then it is a recognisable vfkit process."""
     fd = os.open(no_symlink(log), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     try:
-        return subprocess.Popen(argv, env=dict(LAUNCH_ENV), stdin=subprocess.DEVNULL, stdout=fd,
-                                stderr=subprocess.STDOUT, close_fds=True, start_new_session=True,
-                                cwd=str(cwd))
+        with signals_held():
+            proc = subprocess.Popen(argv, env=dict(LAUNCH_ENV), stdin=subprocess.DEVNULL, stdout=fd,
+                                    stderr=subprocess.STDOUT, close_fds=True, start_new_session=True,
+                                    cwd=str(cwd))
+            CHILDREN.add(proc)
     finally:
         os.close(fd)
+    return proc
+
+
+def reap(proc):
+    """Kill a vfkit child unless it has already exited, and wait for it."""
+    if proc.poll() is None:
+        proc.kill()
+    proc.wait()
+    CHILDREN.discard(proc)
 
 
 def launch(name, cfg, lock, _extra=()):
     """Boot the instance and record its identity. Callers verify isolation afterwards."""
     d = instance_dir(name, must_exist=True)
     argv = render_argv(name, cfg, lock, _extra)
-    proc = spawn(argv, d, d / 'vfkit.log')
+    proc = None
     try:
+        with signals_held():        # a signal during spawn is raised here, once `proc` is set
+            proc = spawn(argv, d, d / 'vfkit.log')
         deadline = time.time() + 15
         while True:
             m = PTY_RE.search((d / 'vfkit.log').read_text(errors='replace'))
@@ -97,12 +114,12 @@ def launch(name, cfg, lock, _extra=()):
         rec = {k: ident[k] for k in ('pid', 'exe', 'argv', 'start')}
         rec['pty'] = m.group(1)
         write_json(d / 'vm.json', rec)
+        CHILDREN.discard(proc)      # recorded: from here on `stop` finds it by its identity
         return rec
     except BaseException:
         with uninterruptible():     # never leave an unrecorded vfkit behind
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
+            if proc is not None:
+                reap(proc)
         raise
 
 
@@ -122,8 +139,16 @@ def vm_procs(name):
     out = []
     for pid in user_pids():
         if is_lab_vfkit(exe_path(pid)):
-            ident = identity(pid)
-            if ident and is_lab_vfkit(ident['exe']) and disk_device(name) in parse_argv(ident['argv'])[1]:
+            ident, tries = identity(pid), 0
+            while ident is None and exe_path(pid):    # still there, but which instance it serves cannot be read
+                tries += 1
+                if tries > 20:
+                    raise LabError(f'cannot read the command line of lab vfkit pid {pid}')
+                time.sleep(0.05)      # a process that is just exiting can be unreadable for a moment
+                ident = identity(pid)
+            if ident is None:
+                continue              # exited in the meantime
+            if is_lab_vfkit(ident['exe']) and disk_device(name) in parse_argv(ident['argv'])[1]:
                 out.append(ident)
     return out
 
@@ -147,9 +172,42 @@ def running(name):
 
 
 def xpc_pids(disk):
-    """The Virtualization.framework XPC process(es) that hold this instance's disk open."""
-    r = run(['/usr/sbin/lsof', '-n', '-w', '-t', '--', str(disk)])
-    return sorted(int(p) for p in r.stdout.split() if (identity(int(p)) or {}).get('exe') == XPC_EXE)
+    """The Virtualization.framework XPC process(es) that hold this instance's disk open.
+
+    lsof exits 1 both when nobody has the file open and when it fails. So this process holds the
+    disk open itself while asking, and a listing without our own pid is a failed lookup, not
+    "nobody". Raises if the lookup fails or a listed process cannot be identified."""
+    disk = no_symlink(disk)
+    try:
+        fd = os.open(disk, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return []                   # a missing file cannot be found open by its path either
+    try:
+        r = run(['/usr/sbin/lsof', '-n', '-w', '-t', '--', str(disk)])
+    finally:
+        os.close(fd)
+    words, me = r.stdout.split(), os.getpid()
+    pids = [int(p) for p in words if p.isdigit()]
+    if r.returncode != 0 or len(pids) != len(words) or me not in pids:
+        raise LabError(f'cannot tell which processes hold {disk.name} (lsof exit {r.returncode})')
+    out = []
+    for p in pids:
+        exe = exe_path(p) if p != me else None
+        if p != me and exe is None and alive(p):
+            raise LabError(f'cannot identify pid {p}, which holds {disk.name}')
+        if exe == XPC_EXE:
+            out.append(p)
+    return sorted(out)
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
 
 
 def stop(name, timeout=20):
@@ -175,6 +233,19 @@ def stop(name, timeout=20):
     if vmj.exists() or vmj.is_symlink():
         no_symlink(vmj).unlink()
     return bool(found)
+
+
+def run_to_exit(argv, cwd, log, timeout):
+    """Run a vfkit to completion (the build VM). However this returns, it leaves nothing running."""
+    proc = None
+    try:
+        with signals_held():        # a signal during spawn is raised here, once `proc` is set
+            proc = spawn(argv, cwd, log)
+        return wait_exit(proc, timeout)
+    finally:
+        if proc is not None:
+            with uninterruptible():
+                reap(proc)
 
 
 def wait_exit(proc, timeout):

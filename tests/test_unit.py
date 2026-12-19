@@ -497,8 +497,9 @@ GOOD_FACTS = {
                  '169.254.169.254 RTNETLINK answers: Network is unreachable',
                  '2001:db8::1 RTNETLINK answers: Network is unreachable'],
     'mount': ['ext4 /', 'proc /proc', 'overlay /var/lib/docker/x'], 'block': ['vda 16777216'],
-    'vport': ['vport2p0'], 'vportscan': ['1'], 'envscan': ['80'], 'cpus_online': ['0-1'], 'memtotal_kb': ['2000000'],
+    'vport': ['vport2p0'], 'envhit': [], 'envscan': ['80'], 'cpus_online': ['0-1'], 'memtotal_kb': ['2000000'],
     'dockerd': ['active'], 'ss_ok': ['1'], 'tcplisten': [], 'dockerrun': ['n0nce'], 'end': ['1']}
+GOOD_FACTS.update({f'{k}_n': [str(len(GOOD_FACTS[k]))] for k in verify.LISTS})   # each scan completed
 
 
 class VerifyTests(LabTestCase):
@@ -516,7 +517,7 @@ class VerifyTests(LabTestCase):
                  'G-MOUNTS': {'mount': ['ext4 /', 'virtiofs /mnt']},
                  'G-BLOCK': {'block': ['vda 16777216', 'vdb 2048']},
                  'G-VSOCK': {'virtio': GOOD_FACTS['virtio'] + ['0x0013 vmw_vsock_virtio_transport']},
-                 'G-PORTS': {'vport': ['vport0p0 -', 'vport0p1 org.example'], 'vportscan': ['2']},
+                 'G-PORTS': {'vport': ['vport0p0 -', 'vport0p1 org.example'], 'vport_n': ['2']},
                  'G-CREDS': {'envhit': ['123 SSH_AUTH_SOCK']},
                  'G-CPU': {'cpus_online': ['0-7']}, 'G-MEM': {'memtotal_kb': ['9000000']},
                  'G-DOCKERD': {'tcplisten': ['LISTEN 0 4096 *:2375 *:* users:(("dockerd",pid=1,fd=3))']},
@@ -564,10 +565,11 @@ class VerifyTests(LabTestCase):
         self.assertNotIn('\x9b', r.line())
 
     def test_facts_parsing_ignores_noise(self):
-        f = verify.parse_facts('junk\nF virtio 0x0002 virtio_blk\n F fake 1\nF end 1\n')
-        self.assertEqual(dict(f), {'virtio': ['0x0002 virtio_blk'], 'end': ['1']})
+        f = verify.parse_facts('junk\nF virtio 0x0002 virtio_blk\n F fake 1\nF fake 1\nF end 1\n')
+        self.assertEqual((dict(f), f.malformed), ({'virtio': ['0x0002 virtio_blk'], 'end': ['1']}, frozenset()))
         f = verify.parse_facts('F virtio 0x0002 virtio_blk\nF virtio 0x01 bogus\nF envscan many\nF cpus_online 0-1\n')
-        self.assertEqual(f, {'cpus_online': ['0-1']})
+        self.assertEqual((dict(f), f.malformed), ({'virtio': ['0x0002 virtio_blk'], 'cpus_online': ['0-1']},
+                                                  {'virtio', 'envscan'}))
         statuses = {r.id: r.status for r in verify.guest_checks(f, CFG, 'n')}
         self.assertEqual((statuses['G-VIRTIO'], statuses['G-CREDS'], statuses['G-CPU']), ('NOT RUN', 'NOT RUN', 'PASS'))
 

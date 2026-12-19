@@ -32,15 +32,15 @@ All instance commands take `NAME=<name>` (default `lab`; lowercase letters, digi
 
 | Target | What it does |
 |---|---|
-| `make create` | Build the baseline if missing or out of date, then clone instance `NAME`. If the instance exists it is left unchanged. |
-| `make start` | Check vfkit, baseline and disk, boot, run all checks. If any check is not PASS the VM is stopped and the command fails. If the VM is already running, it is only verified (and left running); the exit status is the verify result. |
+| `make create` | Build the baseline if missing or out of date, then clone instance `NAME`. If the instance exists it is left unchanged. Waits while another command builds or clones the baseline. |
+| `make start` | Check vfkit, baseline and disk, boot, run all checks. If any check is not PASS the VM is stopped and the command fails. The VM is also stopped if the command fails, cannot write its output or is interrupted (Ctrl-C, SIGTERM, SIGHUP) before verification succeeded; only SIGKILL can leave it running (`make status` shows it, `make stop` recovers it). If the VM is already running, it is only verified (and left running); the exit status is the verify result. |
 | `make stop` | Stop the VM (SIGTERM, then SIGKILL). |
-| `make status` | Show running state, devices, limits, disk use, and the instance's baseline digest compared with the current one. Exits 1 if the instance does not exist, or if a VM process that was not recorded still holds its disk (`make stop` recovers it). "Running" does not mean verified; use `make verify` for that. |
+| `make status` | Show running state, devices, limits, disk use, and the instance's baseline digest compared with the current one (`STALE`, or `INCOMPLETE RESET` if a reset did not finish). Exits 1 if the instance does not exist, if a VM process that was not recorded still holds its disk (`make stop` recovers it), or if the processes cannot be listed. "Running" does not mean verified; use `make verify` for that. |
 | `make shell` | Attach to the serial console. Needs a terminal. |
 | `make verify` | Run all isolation checks on the running VM. |
-| `make reset` | Replace the instance disk and EFI variables with fresh clones of the baseline. A running VM is restarted and re-verified; a stopped VM stays stopped. |
+| `make reset` | Replace the instance disk and EFI variables with fresh clones of the baseline. Both clones are made before either file is replaced. If a reset is interrupted, `make start` refuses the instance until a reset completes. A running VM is restarted and re-verified; a stopped VM stays stopped. |
 | `make destroy` | Stop and delete the instance. |
-| `make clean` | Delete the cached baseline and downloads (not instances; refuses if any instance exists). |
+| `make clean` | Delete the cached baseline and downloads (not instances; refuses if any instance exists, and refuses as busy while another command builds or clones the baseline). |
 | `make test` | Unit tests. No VM is started. |
 | `make test-e2e` | End-to-end tests with real VMs named `selftest-*`, including deliberately broken ones. Takes several minutes. |
 | `make lock-packages` | Maintainer step: re-resolve and pin the package list (see "Updating pins"). |
@@ -62,10 +62,10 @@ Edit `lab.json`. All three keys are required.
 
 ```
 PASS     H-DEVICES     [host] devices [...]
-NOT RUN  G-ROUTES      [guest] no observation for defroute4/defroute6/routeget
+NOT RUN  G-ROUTES      [guest] missing, malformed or incomplete: routeget; default routes v4=0 v6=0; ...
 ```
 
-- `PASS`: the check observed what it claims. `FAIL`: it observed a violation. `NOT RUN`: it could not observe anything (VM stopped, console busy, missing tool, malformed output). `NOT RUN` is never treated as success.
+- `PASS`: the check observed what it claims. `FAIL`: it observed a violation. `NOT RUN`: it could not observe, or could not show that its observation was complete (VM stopped, console busy, missing tool, failed lsof, malformed or truncated output). `NOT RUN` is never treated as success.
 - Exit code of `bin/lab verify <name>`: `0` all 21 checks PASS; `1` at least one FAIL; `2` no FAIL but at least one NOT RUN. `make` reports any failure as its own exit code 2, so scripts that need to tell the cases apart should call `bin/lab` directly.
 - `[host]` checks (`H-*`) inspect the vfkit process from outside the guest: binary hash and signature, exact command line, device list, open files and sockets, environment, disk size. They are the authoritative evidence.
 - `[guest]` checks (`G-*`) run a probe over the console. Guest root can forge these, so they only corroborate the host checks.

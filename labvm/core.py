@@ -244,20 +244,79 @@ def exe_path(pid):
 
 
 def user_pids():
+    """Every pid of this user. Raises unless ps succeeded and listed this process itself: a failed
+    listing must never read as "no processes"."""
     r = run(['/bin/ps', '-U', str(os.getuid()), '-o', 'pid='])
-    return [int(p) for p in r.stdout.split() if p.isdigit()]
+    words = r.stdout.split()
+    pids = [int(p) for p in words if p.isdigit()]
+    if r.returncode != 0 or len(pids) != len(words) or os.getpid() not in pids:
+        raise LabError(f'cannot list processes (ps exit {r.returncode}: {safe_text(r.stderr.strip(), 200)})')
+    return pids
+
+
+# ---- signals -------------------------------------------------------------------
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+_held = {'on': False, 'pending': None}
+
+
+class Terminated(BaseException):
+    """SIGTERM/SIGHUP turned into an exception so cleanup (stopping a VM) still runs."""
+
+
+def _interrupt(signum):
+    # From the first signal on the process is terminating: later ones are ignored, so they
+    # cannot interrupt the cleanup this exception starts.
+    for s in SIGNALS:
+        signal.signal(s, signal.SIG_IGN)
+    raise KeyboardInterrupt() if signum == signal.SIGINT else Terminated(signum)
+
+
+def on_signal(signum, _frame):
+    if _held['on']:
+        _held['pending'] = _held['pending'] or signum
+    else:
+        _interrupt(signum)
+
+
+def handle_signals():
+    """SIGINT, SIGTERM and SIGHUP raise KeyboardInterrupt / Terminated (exit 130 / 128+n)."""
+    for s in SIGNALS:
+        signal.signal(s, on_signal)
+
+
+@contextlib.contextmanager
+def signals_held():
+    """Raise a signal that arrives inside the block only when the block ends. This is done in
+    Python, not by blocking or ignoring signals in the OS, so a child started inside the block
+    (vfkit) does not inherit a changed signal disposition."""
+    outer = _held['on']
+    _held['on'] = True
+    try:
+        yield
+    finally:
+        _held['on'] = outer
+        if not outer and _held['pending']:
+            signum, _held['pending'] = _held['pending'], None
+            _interrupt(signum)
 
 
 @contextlib.contextmanager
 def uninterruptible():
     """Hold off SIGINT/SIGTERM/SIGHUP so a cleanup step (stopping a VM) runs to completion."""
-    sigs = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
-    old = [signal.signal(s, signal.SIG_IGN) for s in sigs]
+    old = [signal.signal(s, signal.SIG_IGN) for s in SIGNALS]
     try:
         yield
     finally:
-        for s, h in zip(sigs, old):
+        for s, h in zip(SIGNALS, old):
             signal.signal(s, h)
+
+
+def fsync_dir(d):
+    fd = os.open(d, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def identity(pid):
