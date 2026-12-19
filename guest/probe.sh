@@ -86,6 +86,8 @@ EOF
 }
 
 # creds ROOT: search every process environment under ROOT (/proc) in one pass.
+# Only a NUL starts a record (a value may hold newlines, which tr makes spaces),
+# so a name is matched only at a record's start, and only names are printed.
 # "F envhit <pid> <VAR>" per credential-like variable, as soon as it is seen;
 # "F envscan <n>" for the environments actually read; "F envhit_n <hits>" only
 # if every environment that exists could be read and searched. Kernel threads,
@@ -100,7 +102,7 @@ creds() {
     for e in "$1"/[0-9]*/environ; do
         p=${e%/environ}
         p=${p##*/}
-        if vars=$( { tr '\0' '\n' < "$e"; } 2>/dev/null ); then
+        if vars=$( { tr '\n\0' ' \n' < "$e"; } 2>/dev/null ); then
             scanned=$((scanned + 1))
             # grep exits 0 on a hit and 1 on none; anything else is a failure.
             # -a: values with odd bytes must not turn the answer into "Binary file matches".

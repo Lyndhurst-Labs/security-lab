@@ -332,6 +332,17 @@ class E2E(unittest.TestCase):
         self.assertEqual((code, st['G-CREDS']), (1, 'FAIL'))
         self.gsh(name, 'pkill -f "sleep 600"; sleep 1')
         self.assertEqual(self.verify(name)[0], 0)
+        # guest-side false-positive control, self-contained: ONE variable
+        # whose value holds a newline and then a canary-like assignment. The naive tr '\0' '\n' | grep view of that
+        # process sees a canary, so the fixture is really there; the probe must not, and verify must pass.
+        decoy = f'LAB_CANARY_{secrets.token_hex(3).upper()}'
+        self.gsh(name, f"SELFTEST_NOTES=\"$(printf 'synthetic\\n{decoy}=1')\" setsid sleep 700 "
+                       '>/dev/null 2>&1 < /dev/null &')
+        naive = f"tr '\\0' '\\n' < /proc/$(pgrep -n -f 'sleep 700')/environ | grep -c '^{decoy}='"
+        self.assertEqual(self.gsh(name, naive)[1].strip(), '1', 'control: the decoy was not planted')
+        code, st = self.verify(name)
+        self.assertEqual((code, st['G-CREDS']), (0, 'PASS'))
+        self.gsh(name, 'pkill -f "sleep 700"; sleep 1')
 
         # disk: writes past the end fail and the host file does not grow
         disk = core.instance_dir(name) / 'disk.raw'

@@ -33,9 +33,9 @@ All instance commands take `NAME=<name>` (default `lab`; lowercase letters, digi
 | Target | What it does |
 |---|---|
 | `make create` | Build the baseline if missing or out of date, then clone instance `NAME`. If the instance exists it is left unchanged. Waits while another command builds or clones the baseline. |
-| `make start` | Check vfkit, baseline and disk, boot, run all checks. If any check is not PASS the VM is stopped and the command fails. The VM is also stopped if the command fails, cannot write its output or is interrupted (Ctrl-C, SIGTERM, SIGHUP) before verification succeeded. Three cases can still leave it running unverified: SIGKILL of the command, a crash of the Python interpreter, or a failure of the cleanup itself (vfkit does not exit, or the processes cannot be listed), which is reported as an error. `make status` and `make start` detect such a VM and `make stop` recovers it. If the VM is already running, it is only verified (and left running); the exit status is the verify result. |
+| `make start` | Check vfkit, baseline and disk, boot, run all checks. If any check is not PASS the VM is stopped and the command fails. The VM is also stopped if the command fails, cannot write its output or is interrupted (Ctrl-C, SIGTERM, SIGHUP) before verification succeeded. Three cases can still leave it running unverified: SIGKILL of the command, a crash of the Python interpreter, or a failure of the cleanup itself (vfkit does not exit, or the processes cannot be listed), which is reported as an error. Nothing records that such a VM is unverified: `make status` shows it as `running` if its launch was recorded and as `NOT STOPPED` if not, and `make start` refuses an unrecorded one. `make stop` recovers it (see "After an interrupted start"). If the VM is already running, it is only verified, never stopped. If that verification does not succeed or ends in an error, stderr says `NOT verified` and that the VM may still be running; `bin/lab start <name>` then exits with the verify result, or 1 on an error. |
 | `make stop` | Stop the VM (SIGTERM, then SIGKILL). |
-| `make status` | Show running state, devices, limits, disk use, and the instance's baseline digest compared with the current one (`STALE`, or `INCOMPLETE RESET` if a reset did not finish). Exits 1 if the instance does not exist, if a VM process that was not recorded still holds its disk (`make stop` recovers it), or if the processes cannot be listed. "Running" does not mean verified; use `make verify` for that. |
+| `make status` | Show running state, devices, limits, disk use, and the instance's baseline digest compared with the current one (`STALE`, or `INCOMPLETE RESET` if a reset did not finish). `bin/lab status <name>` exits 1 if the instance does not exist, if a VM process that was not recorded still holds its disk (`make stop` recovers it), or if the processes cannot be listed. Through `make`, any failure of start, status or verify is exit 2 and success is 0 (see "Reading verify output"). "Running" only means a recorded vfkit process exists, not that it was verified. Status neither checks isolation nor remembers a past check, and says so on an `isolation: NOT ATTESTED` line whenever a VM is present. Use `make verify` to check. |
 | `make shell` | Attach to the serial console. Needs a terminal. |
 | `make verify` | Run all isolation checks on the running VM. |
 | `make reset` | Replace the instance disk and EFI variables with fresh clones of the baseline. Both clones are made before either file is replaced. If a reset is interrupted, `make start` refuses the instance until a reset completes. A running VM is restarted and re-verified; a stopped VM stays stopped. |
@@ -70,6 +70,18 @@ NOT RUN  G-ROUTES      [guest] missing, malformed or incomplete: routeget; defau
 - `[host]` checks (`H-*`) inspect the vfkit process from outside the guest: binary hash and signature, exact command line, device list, open files and sockets, environment, disk size. They are the authoritative evidence.
 - `[guest]` checks (`G-*`) run a probe over the console. Guest root can forge these, so they only corroborate the host checks.
 - While `make shell` is attached, guest checks are NOT RUN because the console is in use.
+
+## After an interrupted start
+
+A running VM is not evidence that it was verified. Verification is a result at one point in time: `make start` and `make verify` print it, and it is stored nowhere. `make status` neither checks isolation nor remembers a past check. Whenever a VM is present it prints a line starting `isolation: NOT ATTESTED`.
+
+`make start` stops the VM on every way out before verification succeeded, except when the command is killed with SIGKILL, the Python interpreter crashes, or the cleanup itself fails. What `make status` then shows:
+
+- Killed or crashed after the VM was recorded: `running`, and `bin/lab status <name>` exits 0. This is the same output as for a VM whose verification passed.
+- Killed or crashed before the VM was recorded: `NOT STOPPED: unrecorded vfkit pid ...`, and `bin/lab status <name>` exits 1. `make start` refuses the instance, and `make verify` reports every check `NOT RUN` with `no recorded VM is running`.
+- The cleanup failed: `make start` reported an error. Status shows `running` or `NOT STOPPED`, depending on how far the cleanup got, or an error if the processes cannot be listed.
+
+To recover, run `make stop NAME=<name>`, then `make start NAME=<name>` (`NAME` defaults to `lab`). A fresh start stops the VM if verification fails. To check a recorded VM in place instead, run `make verify NAME=<name>`. `make start` on a VM that is already running only verifies it and never stops it, even when that verification fails. It then prints a line starting `<name>: NOT verified:` on stderr, which says the VM may still be running; `make status NAME=<name>` shows whether it is.
 
 ## Using the shell
 
