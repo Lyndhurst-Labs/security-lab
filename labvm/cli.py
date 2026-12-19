@@ -27,6 +27,21 @@ def unrecorded(name):
     return None
 
 
+def note_not_verified(name):
+    """Start found a VM, did not stop it, and could not verify it. Say only that: the VM may have gone
+    meanwhile. A failed write is dropped, so the note cannot hide an error or change the exit code."""
+    try:
+        sys.stdout.flush()          # verify's lines first
+    except OSError:
+        pass
+    try:
+        print(f'{name}: NOT verified: this command did not start the VM it found, so it did not stop it; the VM '
+              f'may still be running (see: make status NAME={name}; to stop it: make stop NAME={name})',
+              file=sys.stderr)
+    except OSError:
+        pass
+
+
 def op_lock(name):
     """Serialises lifecycle operations on one instance (waits for the holder)."""
     return flocked(instance_dir(name, must_exist=True) / 'op.lock', wait=True)
@@ -65,7 +80,12 @@ def cmd_start(name, _extra=()):
     with op_lock(name):
         if running(name):
             print(f'{name}: already running (not started by this command); verifying it, leaving it up')
-            code, _ = verify_mod.verify(name)
+            code = None
+            try:
+                code, _ = verify_mod.verify(name)
+            finally:                    # a non-zero code or any exception: this VM is not stopped here
+                if code != 0:
+                    note_not_verified(name)
             return code
         why = unrecorded(name)
         if why:
@@ -168,7 +188,13 @@ def cmd_status(name):
     why = None if rec else unrecorded(name)
     state = f'running, pid {rec["pid"]}, console {rec["pty"]}' if rec else f'NOT STOPPED: {why}' if why else 'stopped'
     print(f'{name}: {state}')
+    # Status keeps and shows no verification state: a stored result would go stale and attest falsely.
+    if why:
+        print('  isolation: NOT ATTESTED. No verification applies to this VM: verify only checks a recorded VM '
+              f'(run: make stop NAME={name})')
     if rec:
+        print('  isolation: NOT ATTESTED. "running" only means a recorded vfkit process exists; status neither '
+              f'checks isolation nor remembers a past check (run: make verify NAME={name})')
         opts, devices, unknown = parse_argv(rec['argv'])
         print(f'  running: {opts.get("--cpus")} vCPU, {opts.get("--memory")} MiB; devices: '
               + ', '.join(x.split(',')[0] + ('(pty)' if x.endswith('pty') else '') for x in devices)

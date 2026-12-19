@@ -27,6 +27,10 @@ def quiet(fn, *a, **kw):
     return result, buf.getvalue()
 
 
+# Any wording in status output that could be read as "this VM was verified".
+POSITIVE_CLAIM = r'(?i)(?<!not )(verified|attested)|\bpass(ed)?\b'
+
+
 class FakeProc:
     def __init__(self, wait_effects=()):
         self.pid, self.killed, self.waits = 999999, False, list(wait_effects)
@@ -59,10 +63,99 @@ class StartTests(LabTestCase):
         for code in (0, 1, 2):
             with mock.patch.object(cli, 'running', return_value={'pid': 1}), \
                     mock.patch.object(cli.verify_mod, 'verify', return_value=(code, [])) as v, \
-                    mock.patch.object(cli, 'stop') as stop:
+                    mock.patch.object(cli, 'stop') as stop, contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(quiet(cli.cmd_start, 'lab')[0], code)
             v.assert_called_once_with('lab')
             stop.assert_not_called()                     # someone else's running VM is left alone
+
+    def assert_one_note(self, err):
+        """stderr holds exactly one note about the VM start found, and it claims no more than start knows."""
+        notes = [line for line in err.splitlines() if line.startswith('lab: NOT verified: ')]
+        self.assertEqual(len(notes), 1, err)
+        for part in ('did not start', 'did not stop it', 'may still be running', '(see: make status NAME=lab;',
+                     'make stop NAME=lab)'):
+            self.assertIn(part, notes[0])
+        self.assertNotIn('STILL RUNNING', err)
+
+    def test_already_running_and_not_verified_is_noted_never_stopped(self):
+        """The verify code is returned as it is; 1 and 2 add the note on stderr, 0 adds nothing."""
+        self.make_instance()
+        for code in (0, 1, 2):
+            with self.subTest(code=code):
+                err = io.StringIO()
+                with mock.patch.object(cli, 'running', return_value={'pid': 1}), \
+                        mock.patch.object(cli.verify_mod, 'verify', return_value=(code, [])), \
+                        mock.patch.object(cli, 'stop') as stop, contextlib.redirect_stderr(err):
+                    self.assertEqual(quiet(cli.cmd_start, 'lab')[0], code)
+                stop.assert_not_called()
+                if code == 0:
+                    self.assertEqual(err.getvalue(), '')
+                else:
+                    self.assertEqual(len(err.getvalue().splitlines()), 1, err.getvalue())
+                    self.assert_one_note(err.getvalue())
+
+    def test_vm_gone_by_the_time_verify_looks_is_not_called_running(self):
+        """start sees a recorded VM, which is gone when the real verify looks: every check is NOT RUN, and
+        the note says only that the VM may still be running."""
+        self.make_instance()
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(cli, 'running', return_value={'pid': 1}), \
+                mock.patch.object(verify, 'running', return_value=None), \
+                mock.patch.object(cli, 'stop') as stop, redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.cmd_start('lab')
+        self.assertEqual(code, 2)
+        stop.assert_not_called()
+        checks = [line for line in out.getvalue().splitlines() if line.startswith('NOT RUN ')]
+        self.assertEqual(len(checks), len(verify.HOST + verify.GUEST_IDS))
+        self.assertTrue(all(line.endswith('no recorded VM is running (see: make status)') for line in checks), out)
+        self.assertEqual(len(err.getvalue().splitlines()), 1, err.getvalue())
+        self.assert_one_note(err.getvalue())
+        self.assertNotIn('STILL RUNNING', out.getvalue())
+
+    def test_verify_error_on_a_found_vm_is_noted_and_propagates(self):
+        """verify raising on the VM start found: the note is printed, the same exception propagates, and
+        main() reports it and exits as it did before the note existed."""
+        SignalState.keep_signal_handlers(self)          # main() installs the CLI's signal handlers
+        self.make_instance()
+        for exc, exit_code in ((core.LabError('cannot read the command line of lab vfkit pid 1'), 1),
+                               (OSError(5, 'Input/output error'), 1), (KeyboardInterrupt(), 130),
+                               (cli.Terminated(15), 143)):
+            with self.subTest(exc=repr(exc)), mock.patch.object(cli, 'running', return_value={'pid': 1}), \
+                    mock.patch.object(verify, 'running', side_effect=exc), mock.patch.object(cli, 'stop') as stop:
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), self.assertRaises(type(exc)) as raised:
+                    quiet(cli.cmd_start, 'lab')
+                self.assertIs(raised.exception, exc)
+                self.assert_one_note(err.getvalue())
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), redirect_stdout(io.StringIO()):
+                    self.assertEqual(cli.main(['start', 'lab']), exit_code)
+                self.assert_one_note(err.getvalue())
+                if exit_code == 1:
+                    self.assertIn(f'lab: error: {exc}', err.getvalue())
+                    self.assertLess(err.getvalue().index('lab: NOT verified'), err.getvalue().index('lab: error:'))
+                stop.assert_not_called()
+
+    def test_a_note_that_cannot_be_written_changes_nothing(self):
+        """stderr gone: the note is dropped, the verify code still returned. stdout gone: the note still
+        reaches stderr."""
+        class FlushFails(io.StringIO):              # stdout whose reader has gone (a closed pipe)
+            def flush(self):
+                raise BrokenPipeError(32, 'Broken pipe')
+        self.make_instance()
+        for code in (1, 2):
+            with self.subTest(code=code), mock.patch.object(cli, 'running', return_value={'pid': 1}), \
+                    mock.patch.object(cli.verify_mod, 'verify', return_value=(code, [])), \
+                    mock.patch.object(cli, 'stop') as stop:
+                err = BrokenStdout()                    # used as stderr: every write raises BrokenPipeError
+                err.broken = True
+                with contextlib.redirect_stderr(err):
+                    self.assertEqual(quiet(cli.cmd_start, 'lab')[0], code)
+                err = io.StringIO()
+                with redirect_stdout(FlushFails()), contextlib.redirect_stderr(err):
+                    self.assertEqual(cli.cmd_start('lab'), code)
+                self.assert_one_note(err.getvalue())
+                stop.assert_not_called()
 
     def test_termination_during_start_stops_the_vm(self):              # item 2
         d = self.make_instance()
@@ -105,6 +198,36 @@ class StartTests(LabTestCase):
             self.assertIn('STALE (run: make reset NAME=lab)', quiet(cli.cmd_status, 'lab')[1])
             core.write_json(d / 'baseline.json', {'disk.raw': 'cur' * 8})
             self.assertIn('up to date', quiet(cli.cmd_status, 'lab')[1])
+
+    def test_status_of_a_running_vm_attests_nothing(self):
+        """A start killed after recording the VM leaves output identical to a verified VM's: status
+        must say that "running" attests nothing, and must not claim any verification."""
+        d = self.make_instance()
+        (d / 'disk.raw').write_bytes(b'')
+        rec = {'pid': 4242, 'pty': '/dev/ttys001', 'argv': vm.render_argv('lab', CFG, self.lock)}
+        with mock.patch.object(cli, 'load_config', return_value=CFG), \
+                mock.patch.object(cli, 'running', return_value=rec):
+            code, out = quiet(cli.cmd_status, 'lab')
+        self.assertEqual(code, 0)
+        self.assertEqual(out.splitlines()[0], 'lab: running, pid 4242, console /dev/ttys001')
+        notes = [line for line in out.splitlines() if 'isolation: NOT ATTESTED' in line]
+        self.assertEqual(len(notes), 1, out)
+        for part in ('"running" only means a recorded vfkit process exists',
+                     'status neither checks isolation nor remembers a past check', '(run: make verify NAME=lab)'):
+            self.assertIn(part, notes[0])
+        self.assertNotRegex(out, POSITIVE_CLAIM)
+
+    def test_status_of_a_stopped_instance_has_no_attestation_line(self):
+        d = self.make_instance()
+        (d / 'disk.raw').write_bytes(b'')
+        with mock.patch.object(cli, 'load_config', return_value=CFG), \
+                mock.patch.object(cli, 'vm_procs', return_value=[]), mock.patch.object(cli, 'xpc_pids', return_value=[]):
+            code, out = quiet(cli.cmd_status, 'lab')
+        self.assertEqual(code, 0)
+        self.assertTrue(out.startswith('lab: stopped\n'), out)
+        self.assertNotIn('isolation:', out)
+        self.assertNotIn('make verify', out)
+        self.assertNotRegex(out, POSITIVE_CLAIM)
 
 
 class InterruptTests(LabTestCase):
@@ -165,6 +288,37 @@ class OrphanTests(LabTestCase):
                 self.assertEqual(code, 1)
                 self.assertIn('NOT STOPPED', out)
                 self.assertIn(want, out)
+
+    def test_status_of_an_unrecorded_vm_says_no_verification_applies(self):
+        d = self.make_instance()
+        (d / 'disk.raw').write_bytes(b'')
+        with mock.patch.object(cli, 'load_config', return_value=CFG):
+            for procs, xpcs in (([{'pid': 4242}], []), ([], [4343])):
+                with self.subTest(procs=procs, xpcs=xpcs), mock.patch.object(cli, 'vm_procs', return_value=procs), \
+                        mock.patch.object(cli, 'xpc_pids', return_value=xpcs):
+                    code, out = quiet(cli.cmd_status, 'lab')
+                    self.assertEqual(code, 1)
+                    self.assertTrue(out.startswith('lab: NOT STOPPED: '), out)
+                    self.assertIn('(run: make stop NAME=lab)', out.splitlines()[0])     # kept as it was
+                    notes = [line for line in out.splitlines() if 'isolation: NOT ATTESTED' in line]
+                    self.assertEqual(len(notes), 1, out)
+                    self.assertIn('No verification applies to this VM', notes[0])
+                    self.assertIn('(run: make stop NAME=lab)', notes[0])
+                    self.assertNotIn('make verify', out)        # verify cannot see an unrecorded VM
+                    self.assertNotRegex(out, POSITIVE_CLAIM)
+
+    def test_verify_without_a_recorded_vm_does_not_say_none_is_running(self):
+        """An unrecorded VM may well be running (start killed before vm.json): every check is NOT RUN,
+        and the evidence says what is actually known."""
+        self.make_instance()
+        (code, results), out = quiet(verify.verify, 'lab')
+        self.assertEqual(code, 2)
+        self.assertEqual(len(results), len(verify.HOST + verify.GUEST_IDS))
+        self.assertEqual({(r.status, r.evidence) for r in results},
+                         {('NOT RUN', 'no recorded VM is running (see: make status)')})
+        self.assertNotIn('VM not running', out)
+        self.assertIn('lab: ISOLATION NOT VERIFIED (0 FAIL, 21 NOT RUN)', out)
+        self.assertEqual(quiet(cli.cmd_verify, 'lab')[0], 2)
 
     def test_stop_recovers_unrecorded_vfkit(self):                      # item 3
         self.make_instance()
@@ -773,6 +927,8 @@ class CredentialScanTests(LabTestCase):
     read or search every environment withholds its count (NOT RUN), and a hit it did see still FAILs."""
 
     SHELLS = [sh for sh in ('/bin/sh', '/bin/dash') if os.access(sh, os.X_OK)]
+    STAT = '(unit test) S 1 {pid} {pid} 0 -1 4194304 0 0 0 0'
+    MARK = 'QZXMARK'            # placed only inside values: the scan must never print it
 
     def setUp(self):
         super().setUp()
@@ -784,11 +940,15 @@ class CredentialScanTests(LabTestCase):
         self.first = self.environ(101, PATH='/usr/bin', HOME='/root')
         self.environ(102, PATH='/usr/bin', NOT_AWS_KEY='x')
 
-    def environ(self, pid, stat='(unit test) S 1 {pid} {pid} 0 -1 4194304 0 0 0 0', **env):
+    def environ(self, pid, stat=STAT, **env):
         """A synthetic /proc/<pid> with an environ file and, unless stat is None, a stat file."""
+        return self.raw_environ(pid, b''.join(f'{k}={v}\0'.encode() for k, v in env.items()), stat)
+
+    def raw_environ(self, pid, data, stat=STAT):
+        """The same with the environ file's exact bytes, so records can hold newlines or lack the final NUL."""
         d = self.proc / str(pid)
         d.mkdir(parents=True)
-        (d / 'environ').write_bytes(b''.join(f'{k}={v}\0'.encode() for k, v in env.items()))
+        (d / 'environ').write_bytes(data)
         if stat is not None:
             (d / 'stat').write_text(f'{pid} {stat}\n'.format(pid=pid))
         return d / 'environ'
@@ -801,9 +961,11 @@ class CredentialScanTests(LabTestCase):
         return f'{d}:/usr/bin:/bin'
 
     def scan(self, sh, path='/usr/bin:/bin'):
-        """(what the scan printed, the status of every guest check with that in place of the good facts)."""
+        """(what the scan printed, the status of every guest check with that in place of the good facts).
+        What it wrote to stderr is kept in self.stderr."""
         r = subprocess.run([sh, str(self.script), 'nonce', str(self.proc)], capture_output=True, text=True,
                            env={'PATH': path})
+        self.stderr = r.stderr
         rest = {k: v for k, v in GOOD_FACTS.items() if k not in ('envhit', 'envhit_n', 'envscan')}
         results = verify.guest_checks(verify.parse_facts(probe_text(rest, r.stdout)), CFG, 'n0nce')
         return r.stdout, {x.id: x.status for x in results}
@@ -813,6 +975,16 @@ class CredentialScanTests(LabTestCase):
         for sh in self.SHELLS:
             with self.subTest(shell=sh):
                 yield sh
+
+    @contextlib.contextmanager
+    def planted(self, envs):
+        """{pid: exact environ text} as extra synthetic processes for one case, removed afterwards."""
+        dirs = [self.raw_environ(pid, data.encode()).parent for pid, data in envs.items()]
+        try:
+            yield
+        finally:
+            for d in dirs:
+                shutil.rmtree(d)
 
     def test_clean_scan_passes_and_an_exited_process_is_not_a_failure(self):
         (self.proc / '103').mkdir()
@@ -878,6 +1050,95 @@ class CredentialScanTests(LabTestCase):
                     out, st = self.scan(sh, self.failing(tool, code))
                     self.assertEqual(out, printed)
                     self.assertEqual(st['G-CREDS'], 'NOT RUN')
+
+    # /proc/<pid>/environ is NUL-separated NAME=value records, and a value may hold newlines. Only a NUL (or the
+    # start of the file) begins a variable; text after a newline inside a value is still that value.
+
+    def test_newline_inside_a_value_is_not_a_variable(self):
+        """False positives: an assignment inside a value is no hit, and no byte of the value is printed."""
+        m = self.MARK
+        decoys = {
+            'canary assignment after a newline': 'NOTES=a\nLAB_CANARY_UNIT=1\0',
+            'marked canary name after a newline': f'NOTES={m}\nLAB_CANARY_{m}={m}\0',
+            'several patterns, value ending in a newline':
+                f'NOTES={m}\nAWS_SECRET_ACCESS_KEY={m}\nSSH_AUTH_SOCK=/tmp/{m}\nGH_TOKEN={m}\nAWS_{m}=1\n\0',
+            'value and record of newlines only, then decoys':
+                f'BLANK=\n\n\n\0\n\n\0NOTES=\n\nGH_TOKEN={m}\n\nLAB_CANARY_{m}=1\n\n\0',
+            'record starting with a newline': f'\nLAB_CANARY_{m}=1\0\nAWS_SECRET_ACCESS_KEY={m}\0\nGH_TOKEN={m}',
+            'newline inside a name': f'AWS_\n{m}=1\0LAB_CANARY\n_{m}=1\0',   # what replaces it is not a name byte
+        }
+        for label, data in decoys.items():
+            with self.subTest(case=label), self.planted({103: data}):
+                for sh in self.each_shell():
+                    out, st = self.scan(sh)
+                    self.assertEqual(out, 'F envhit_n 0\nF envscan 3\n')
+                    self.assertEqual(set(st.values()), {'PASS'})
+                    self.assertNotIn(m, out + self.stderr)
+                    self.assertNotIn('LAB_CANARY_UNIT', out + self.stderr)
+
+    def test_canary_is_found_by_its_own_name_wherever_its_record_is(self):
+        """Real canaries next to, and holding, values with newlines: each reported once, by exact pid and name;
+        the lines of a value add no hit and are not printed."""
+        m, canary = self.MARK, [(103, 'LAB_CANARY_UNIT')]
+        own_lines = (f'PATH=/usr/bin\0LAB_CANARY_UNIT=synthetic\nGH_TOKEN={m}\nAWS_{m}=1\nLAB_CANARY_{m}=1\n\0'
+                     'HOME=/root\0')
+        cases = {
+            'canary whose value holds credential-like lines': ({103: own_lines}, canary),
+            'canary right after a value ending in newlines': ({103: f'NOTES={m}\n\n\0LAB_CANARY_UNIT=synthetic\0'},
+                                                               canary),
+            'canary as the first record': ({103: 'LAB_CANARY_UNIT=synthetic\0PATH=/usr/bin\0'}, canary),
+            'canary as the last record, no final NUL': ({103: f'NOTES={m}\n\0LAB_CANARY_UNIT=synthetic'}, canary),
+            'canary as the only record, no NUL, value ending in a newline': ({103: f'LAB_CANARY_UNIT={m}\n'}, canary),
+            'decoy in a value next to a real canary': (
+                {103: f'NOTES=a\nLAB_CANARY_{m}=1\nGH_TOKEN={m}\0LAB_CANARY_UNIT=synthetic\0'}, canary),
+            'hits in two processes': ({103: f'NOTES=a\nSSH_AUTH_SOCK={m}\0LAB_CANARY_UNIT=synthetic\0',
+                                       104: f'PATH=/usr/bin\0NOTES={m}\n\0SSH_AUTH_SOCK=/tmp/synthetic'},
+                                      canary + [(104, 'SSH_AUTH_SOCK')]),
+        }
+        for label, (envs, hits) in cases.items():
+            want = (''.join(f'F envhit {p} {v}\n' for p, v in hits)
+                    + f'F envhit_n {len(hits)}\nF envscan {2 + len(envs)}\n')
+            with self.subTest(case=label), self.planted(envs):
+                for sh in self.each_shell():
+                    out, st = self.scan(sh)
+                    self.assertEqual(out, want)
+                    self.assertEqual(st['G-CREDS'], 'FAIL')
+                    self.assertNotIn(m, out + self.stderr)
+
+    @unittest.skipIf(os.geteuid() == 0, 'root can read everything')
+    def test_unreadable_environment_with_newlines_is_not_run_and_a_decoy_cannot_turn_it_into_fail(self):
+        m = self.MARK
+        os.chmod(self.raw_environ(103, f'NOTES={m}\nLAB_CANARY_{m}=1\n\0LAB_CANARY_UNIT=synthetic\0'.encode()), 0)
+        for sh in self.each_shell():
+            out, st = self.scan(sh)
+            self.assertEqual(out, 'F envscan 2\n')
+            self.assertEqual(st['G-CREDS'], 'NOT RUN')
+        # a variable inside a value is not a hit "seen anyway": still NOT RUN, not FAIL
+        self.raw_environ(104, f'NOTES={m}\nLAB_CANARY_{m}=1\nGH_TOKEN={m}\0'.encode())
+        for sh in self.each_shell():
+            out, st = self.scan(sh)
+            self.assertEqual(out, 'F envscan 3\n')
+            self.assertEqual(st['G-CREDS'], 'NOT RUN')
+            self.assertNotIn(m, out + self.stderr)
+        # a real one is
+        self.raw_environ(105, f'NOTES={m}\n\0LAB_CANARY_UNIT=synthetic'.encode())
+        for sh in self.each_shell():
+            out, st = self.scan(sh)
+            self.assertEqual(out, 'F envhit 105 LAB_CANARY_UNIT\nF envscan 4\n')
+            self.assertEqual(st['G-CREDS'], 'FAIL')
+            self.assertNotIn(m, out + self.stderr)
+
+    def test_failing_tools_are_not_run_with_newlines_in_values(self):
+        m = self.MARK
+        self.raw_environ(103, f'NOTES={m}\nLAB_CANARY_{m}=1\n\0LAB_CANARY_UNIT=synthetic\0'.encode())
+        for tool, code, printed in (('tr', 1, 'F envscan 0\n'), ('grep', 2, 'F envscan 3\n'),
+                                    ('cut', 1, 'F envscan 3\n')):
+            for sh in self.each_shell():
+                with self.subTest(tool=tool):
+                    out, st = self.scan(sh, self.failing(tool, code))
+                    self.assertEqual(out, printed)
+                    self.assertEqual(st['G-CREDS'], 'NOT RUN')
+                    self.assertNotIn(m, out + self.stderr)
 
 
 class BuildLockTests(LabTestCase):

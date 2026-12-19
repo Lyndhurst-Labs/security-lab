@@ -319,9 +319,10 @@ def verify(name, quiet=False):
     """Run all checks; returns (exit code, results). 0 only if every check is PASS."""
     cfg, lock = load_config(), load_lock()
     rec = running(name)
-    if not rec:
-        results = [Result(c, NOTRUN, 'VM not running', 'host') for c in HOST]
-        results += [Result(c, NOTRUN, 'VM not running', 'guest') for c in GUEST_IDS]
+    if not rec:                     # an unrecorded VM may still be running; verify cannot see it
+        why = 'no recorded VM is running (see: make status)'
+        results = [Result(c, NOTRUN, why, 'host') for c in HOST]
+        results += [Result(c, NOTRUN, why, 'guest') for c in GUEST_IDS]
     else:
         host = host_checks(name, rec, cfg, lock)
         facts, nonce = probe(name, rec)
